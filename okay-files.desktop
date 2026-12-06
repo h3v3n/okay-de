@@ -1,0 +1,15 @@
+[Desktop Entry]
+Name=Files
+GenericName=File Manager
+Comment=Browse and manage files (OKay DE)
+Exec=okay-files %U
+TryExec=okay-files
+Icon=system-file-manager
+Type=Application
+Terminal=false
+StartupWMClass=okay-files
+MimeType=inode/directory;
+Categories=System;FileTools;FileManager;
+Keywords=files;folders;finder;explorer;
+# OKay DE lists its built-in "Files" entry in the App Launcher; this file only registers the MIME handler.
+NoDisplay=true

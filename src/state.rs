@@ -336,6 +336,8 @@ pub struct OkayState {
     pub pending_screencopies: Vec<crate::screencopy::PendingScreencopy>,
     pub pending_native_screenshot: Option<(PathBuf, Option<Rectangle<i32, Logical>>)>,
     pub pending_color_pick: Option<Point<i32, Logical>>,
+    /// Button whose press was consumed by the color picker; its release must not reach clients.
+    pub color_pick_swallowed_button: Option<u32>,
     pub caffeine_child: Option<std::process::Child>,
     pub last_titlebar_click: Option<(ObjectId, Instant)>,
     pub last_status_poll: Instant,
@@ -467,6 +469,7 @@ impl OkayState {
             pending_screencopies: Vec::new(),
             pending_native_screenshot: None,
             pending_color_pick: None,
+            color_pick_swallowed_button: None,
             caffeine_child: None,
             last_titlebar_click: None,
             last_status_poll: Instant::now(),
@@ -1966,7 +1969,7 @@ impl OkayState {
             let _ = child.kill();
             let _ = child.wait();
             self.panel.caffeine_enabled = false;
-            self.overlays.show_osd("Caffeine Mode", "Disabled (Normal Sleep)", None);
+            self.overlays.show_osd("Caffeine", "Off", None);
         } else {
             match std::process::Command::new("systemd-inhibit")
                 .args([
@@ -1981,13 +1984,13 @@ impl OkayState {
                 Ok(child) => {
                     self.caffeine_child = Some(child);
                     self.panel.caffeine_enabled = true;
-                    self.overlays.show_osd("Caffeine Mode", "Enabled (Screen Stay Awake)", None);
+                    self.overlays.show_osd("Caffeine", "Display stays awake", None);
                 }
                 Err(_) => {
                     self.panel.caffeine_enabled = !self.panel.caffeine_enabled;
                     self.overlays.show_osd(
-                        "Caffeine Mode",
-                        if self.panel.caffeine_enabled { "Enabled" } else { "Disabled" },
+                        "Caffeine",
+                        if self.panel.caffeine_enabled { "Display stays awake" } else { "Off" },
                         None,
                     );
                 }

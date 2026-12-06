@@ -495,25 +495,63 @@ fn copy_region_to_shm(
     }
 }
 
-/// Captures a single pixel at `state.pending_color_pick` and copies its `#RRGGBB` hex code to clipboard.
-pub fn capture_pixel_color(
+/// Reasons why sampling a pixel for the Hex color picker can fail.
+#[derive(Debug)]
+pub enum ColorPickError {
+    NoOutputGeometry,
+    NoOutputMode,
+    InvalidOutputSize { w: i32, h: i32 },
+    Gles {
+        stage: &'static str,
+        err: smithay::backend::renderer::gles::GlesError,
+    },
+    ShortReadback { len: usize },
+}
+
+impl std::fmt::Display for ColorPickError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoOutputGeometry => write!(f, "output is not mapped in the space"),
+            Self::NoOutputMode => write!(f, "output has no current mode"),
+            Self::InvalidOutputSize { w, h } => write!(f, "invalid output size {}x{}", w, h),
+            Self::Gles { stage, err } => write!(f, "GLES failure during {}: {}", stage, err),
+            Self::ShortReadback { len } => {
+                write!(f, "pixel readback returned {} bytes (expected 4)", len)
+            }
+        }
+    }
+}
+
+impl std::error::Error for ColorPickError {}
+
+fn gles_err(stage: &'static str) -> impl FnOnce(smithay::backend::renderer::gles::GlesError) -> ColorPickError {
+    move |err| ColorPickError::Gles { stage, err }
+}
+
+/// Samples the composited color at `global_pt` and returns it as `#RRGGBB`.
+///
+/// The scene is rendered into an offscreen texture with damage restricted to the single
+/// sampled pixel, so the GPU only shades 1px instead of the whole output.
+/// Note: smithay's GLES projection (`flip180 * ortho`) stores logical row `y` at GL row `y`,
+/// so the physical `local_y` can be used directly as the `glReadPixels` origin.
+pub fn sample_pixel_hex(
     state: &mut OkayState,
     renderer: &mut GlesRenderer,
     output: &Output,
     scale: Scale<f64>,
-) {
-    let Some(global_pt) = state.pending_color_pick.take() else {
-        return;
-    };
-    let Some(out_geo) = state.space.output_geometry(output) else {
-        return;
-    };
-    let Some(mode) = output.current_mode() else {
-        return;
-    };
+    global_pt: smithay::utils::Point<i32, Logical>,
+) -> Result<String, ColorPickError> {
+    let out_geo = state
+        .space
+        .output_geometry(output)
+        .ok_or(ColorPickError::NoOutputGeometry)?;
+    let mode = output.current_mode().ok_or(ColorPickError::NoOutputMode)?;
     let out_size = mode.size;
     if out_size.w <= 0 || out_size.h <= 0 {
-        return;
+        return Err(ColorPickError::InvalidOutputSize {
+            w: out_size.w,
+            h: out_size.h,
+        });
     }
 
     let local_x = ((global_pt.x - out_geo.loc.x) as f64 * scale.x)
@@ -527,46 +565,77 @@ pub fn capture_pixel_color(
         crate::render::collect_output_elements(state, renderer, output, scale);
     let clear_color = Color32F::from(state.theme.background_color);
     let buf_size: Size<i32, BufferCoords> = (out_size.w, out_size.h).into();
-    let Ok(mut tex) = <GlesRenderer as Offscreen<
-        smithay::backend::renderer::gles::GlesTexture,
-    >>::create_buffer(renderer, Fourcc::Abgr8888, buf_size) else {
-        return;
-    };
+    let mut tex = <GlesRenderer as Offscreen<smithay::backend::renderer::gles::GlesTexture>>::create_buffer(
+        renderer,
+        Fourcc::Abgr8888,
+        buf_size,
+    )
+    .map_err(gles_err("offscreen texture allocation"))?;
 
+    let pixel_dmg: Rectangle<i32, Physical> =
+        Rectangle::new((local_x, local_y).into(), (1, 1).into());
     {
-        let Ok(mut target) = renderer.bind(&mut tex) else {
-            return;
-        };
-        let Ok(mut frame) = renderer.render(&mut target, out_size, Transform::Normal) else {
-            return;
-        };
-        let dmg = Rectangle::from_size(out_size);
-        let _ = frame.clear(clear_color, &[dmg]);
-        let _ = draw_render_elements(&mut frame, scale, &elements, &[dmg]);
-        if frame.finish().is_err() {
-            return;
-        }
+        let mut target = renderer
+            .bind(&mut tex)
+            .map_err(gles_err("binding offscreen texture"))?;
+        let mut frame = renderer
+            .render(&mut target, out_size, Transform::Normal)
+            .map_err(gles_err("starting offscreen frame"))?;
+        frame
+            .clear(clear_color, &[pixel_dmg])
+            .map_err(gles_err("clearing offscreen frame"))?;
+        draw_render_elements(&mut frame, scale, &elements, &[pixel_dmg])
+            .map_err(gles_err("drawing scene elements"))?;
+        let _sync = frame
+            .finish()
+            .map_err(gles_err("finishing offscreen frame"))?;
     }
 
-    let Ok(target) = renderer.bind(&mut tex) else {
-        return;
-    };
+    let target = renderer
+        .bind(&mut tex)
+        .map_err(gles_err("re-binding offscreen texture"))?;
     let region_buf: Rectangle<i32, BufferCoords> =
         Rectangle::new((local_x, local_y).into(), (1, 1).into());
-    let Ok(mapping) = renderer.copy_framebuffer(&target, region_buf, Fourcc::Abgr8888) else {
+    let mapping = renderer
+        .copy_framebuffer(&target, region_buf, Fourcc::Abgr8888)
+        .map_err(gles_err("reading back pixel"))?;
+    let px = renderer
+        .map_texture(&mapping)
+        .map_err(gles_err("mapping readback buffer"))?;
+    if px.len() < 4 {
+        return Err(ColorPickError::ShortReadback { len: px.len() });
+    }
+    // Abgr8888 is little-endian RGBA in memory.
+    Ok(format!("#{:02X}{:02X}{:02X}", px[0], px[1], px[2]))
+}
+
+/// Consumes `state.pending_color_pick`, samples the pixel and copies its `#RRGGBB` hex code
+/// to the clipboard. Failures are logged and reported to the user instead of aborting.
+pub fn capture_pixel_color(
+    state: &mut OkayState,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    scale: Scale<f64>,
+) {
+    let Some(global_pt) = state.pending_color_pick.take() else {
         return;
     };
-    let Ok(px) = renderer.map_texture(&mapping) else {
-        return;
-    };
-    if px.len() >= 4 {
-        let hex = format!("#{:02X}{:02X}{:02X}", px[0], px[1], px[2]);
-        state.overlays.push_clipboard_text(hex.clone());
-        state.set_compositor_clipboard(hex.clone());
-        state.overlays.push_notification(
-            "Color Picker",
-            &format!("Copied {} to clipboard", hex),
-        );
-        state.overlays.show_osd("Color Picked", &hex, None);
+    match sample_pixel_hex(state, renderer, output, scale, global_pt) {
+        Ok(hex) => {
+            tracing::info!(%hex, x = global_pt.x, y = global_pt.y, "Color picker sampled pixel");
+            state.overlays.push_clipboard_text(hex.clone());
+            state.set_compositor_clipboard(hex.clone());
+            state.overlays.push_notification(
+                "Color Picker",
+                &format!("Copied {} to clipboard", hex),
+            );
+            state.overlays.show_osd("Color Picked", &hex, None);
+        }
+        Err(err) => {
+            tracing::warn!(%err, x = global_pt.x, y = global_pt.y, "Color picker failed");
+            state
+                .overlays
+                .push_notification("Color Picker", "Could not read the pixel color");
+        }
     }
 }

@@ -27,9 +27,16 @@ use crate::{
 };
 
 pub const SETTINGS_WIDTH: i32 = 740;
-pub const SETTINGS_HEIGHT: i32 = 490;
+pub const SETTINGS_HEIGHT: i32 = 640;
 const HEADER_HEIGHT: i32 = 38;
 const SIDEBAR_WIDTH: i32 = 185;
+/// Width of grouped content cards in the right pane.
+const CARD_W: i32 = 506;
+/// Height of a single row inside a grouped card.
+const ROW_H: i32 = 34;
+/// Sidebar row pitch and height.
+const SIDEBAR_ROW_STEP: i32 = 34;
+const SIDEBAR_ROW_H: i32 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -63,17 +70,34 @@ impl SettingsTab {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Appearance => "1. Appearance & Anim",
-            Self::Displays => "2. Displays (Ekrany)",
-            Self::Network => "3. Wi-Fi & Network",
-            Self::Bluetooth => "4. Bluetooth",
-            Self::Sound => "5. Sound",
-            Self::MouseKeyboard => "6. Mouse & Keyboard",
-            Self::DefaultApps => "7. Default Apps",
-            Self::SystemInfo => "8. System Info",
-            Self::Shortcuts => "9. Keybindings",
-            Self::AdShield => "10. AdShield & Privacy",
-            Self::Tweaks => "11. Tweaks / Experim.",
+            Self::Appearance => "Appearance",
+            Self::Displays => "Displays",
+            Self::Network => "Wi-Fi",
+            Self::Bluetooth => "Bluetooth",
+            Self::Sound => "Sound",
+            Self::MouseKeyboard => "Mouse & Keyboard",
+            Self::DefaultApps => "Default Apps",
+            Self::SystemInfo => "About",
+            Self::Shortcuts => "Keyboard Shortcuts",
+            Self::AdShield => "AdShield",
+            Self::Tweaks => "Advanced",
+        }
+    }
+
+    fn glyph(self) -> crate::icons::SettingsGlyph {
+        use crate::icons::SettingsGlyph as G;
+        match self {
+            Self::Appearance => G::Appearance,
+            Self::Displays => G::Displays,
+            Self::Network => G::Network,
+            Self::Bluetooth => G::Bluetooth,
+            Self::Sound => G::Sound,
+            Self::MouseKeyboard => G::MouseKeyboard,
+            Self::DefaultApps => G::Apps,
+            Self::SystemInfo => G::About,
+            Self::Shortcuts => G::Keyboard,
+            Self::AdShield => G::Privacy,
+            Self::Tweaks => G::Tweaks,
         }
     }
 }
@@ -125,6 +149,7 @@ enum SettingsAction {
     ToggleDynamicAccent,
     ToggleM3Expressive,
     SetAppearanceMode(crate::panel::AppearanceMode),
+    SetMinimizeEffect(crate::animation::MinimizeEffect),
     SetLightMode(bool),
     AdjustTopbarHeight(i32),
     AdjustDockIconSize(i32),
@@ -152,6 +177,7 @@ enum SettingsAction {
     AdjustAnimSpeed(f32),
     CycleMinimizeEffect,
     ReloadWallpaper,
+    SetWallpaper(&'static str),
     SetDisplayScale(usize, f64),
     CycleDisplayResolution(usize),
     CycleDisplayRefresh(usize),
@@ -224,16 +250,16 @@ impl Default for SettingsState {
         let s = Self {
             open: false,
             active_tab: SettingsTab::Appearance,
-            anim_tab_y: (HEADER_HEIGHT + 10) as f32,
+            anim_tab_y: (HEADER_HEIGHT + 6) as f32,
             position: Point::from((120, 75)),
             dragging: None,
             dragging_slider: None,
             slider_tracks: Vec::new(),
             wifi_networks: Vec::new(),
-            wifi_status: "Click 'Refresh Scan' to query NetworkManager".to_string(),
+            wifi_status: "Click Scan to look for networks".to_string(),
             wifi_password_prompt: None,
             bt_powered: true,
-            bt_status: "Bluetooth Ready (click Scan Devices)".to_string(),
+            bt_status: "Bluetooth is ready".to_string(),
             bt_devices: Vec::new(),
             mic_volume: 80,
             mic_muted: false,
@@ -664,6 +690,24 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
                 state.animations.minimize_effect = state.animations.minimize_effect.next();
                 save_all_prefs(state);
             }
+            SettingsAction::SetMinimizeEffect(effect) => {
+                state.animations.minimize_effect = effect;
+                save_all_prefs(state);
+            }
+            SettingsAction::SetWallpaper(key) => {
+                state.panel.wallpaper = key.to_string();
+                state.desktop.set_selection(key);
+                if key == "custom" {
+                    // Re-read wallpaper.png even when "custom" was already selected.
+                    state.desktop.reload();
+                }
+                state.blur_dirty = true;
+                state.panel.wallpaper_accent = state.desktop.dominant_accent();
+                if state.panel.dynamic_accent {
+                    state.theme.active_border_color = state.panel.accent_f32();
+                }
+                save_all_prefs(state);
+            }
             SettingsAction::ReloadWallpaper => {
                 state.desktop.reload();
                 state.blur_dirty = true;
@@ -885,7 +929,7 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
                 save_all_prefs(state);
             }
             SettingsAction::CycleDefaultFileManager => {
-                let fms = ["thunar", "pcmanfm", "dolphin", "nautilus", "nemo"];
+                let fms = [crate::panel::OKAY_FILES, "thunar", "pcmanfm", "dolphin", "nautilus", "nemo"];
                 let cur = fms
                     .iter()
                     .position(|x| *x == state.panel.default_file_manager)
@@ -1054,64 +1098,66 @@ pub fn render_settings_elements(
     let mut canvas = SettingsCanvas::new(SETTINGS_WIDTH, SETTINGS_HEIGHT);
     canvas.inner.fill_frosted_backdrop_panel(0, 0, SETTINGS_WIDTH, SETTINGS_HEIGHT, 18);
 
-    // Crisp 1px vertical sidebar divider (no extra stacked background rect)
-    canvas.fill_rect_blend(
-        SIDEBAR_WIDTH + 2,
-        8,
-        1,
-        SETTINGS_HEIGHT - 16,
-        [255, 255, 255, 22],
-    );
+    let pal = canvas.pal;
+    let fg_prim = pal.fg_primary();
+    let fg_sec = pal.fg_secondary();
 
-    // Top-left macOS Traffic Light Close button (#ff5f57)
+    // Translucent source-list sidebar slab + hairline divider
+    let sidebar_bg = if pal.light_mode { [255, 255, 255, 110] } else { [255, 255, 255, 9] };
+    canvas.inner.fill_rounded_rect_aa(6, 6, SIDEBAR_WIDTH - 4, SETTINGS_HEIGHT - 12, 13, sidebar_bg);
+    canvas.fill_rect_blend(SIDEBAR_WIDTH + 2, 0, 1, SETTINGS_HEIGHT, pal.divider());
+
+    // Top-left traffic light close button (#ff5f57)
     let close_rect = Rectangle::new((wx + 10, wy + 10).into(), (20, 20).into());
     let close_hovered = rect_contains(close_rect, pointer_x, pointer_y);
     canvas.fill_circle_aa(20.0, 20.0, 6.5, [255, 95, 87, 255]);
     if close_hovered {
-        canvas.draw_text_raw(17, 13, "x", 11.0, [24, 18, 18, 220]);
+        crate::icons::draw_thick_line(&mut canvas.inner, 17.6, 17.6, 22.4, 22.4, 0.7, [90, 20, 16, 230]);
+        crate::icons::draw_thick_line(&mut canvas.inner, 22.4, 17.6, 17.6, 22.4, 0.7, [90, 20, 16, 230]);
     }
     state
         .settings
         .hit_regions
         .push((close_rect, SettingsAction::CloseWindow));
 
-    canvas.draw_text_bold_px(38, 12, "System Settings", 15.0, [244, 246, 255, 255]);
+    // Pane title (macOS shows the selected category as the window title)
+    canvas.inner.draw_text_bold_px(SIDEBAR_WIDTH + 20, 11, state.settings.active_tab.title(), 17.0, fg_prim);
 
-    // Smoothly interpolate sidebar active pill indicator toward selected tab Y
+    // Smoothly animated selection highlight
     let active_idx = SettingsTab::ALL
         .iter()
         .position(|t| *t == state.settings.active_tab)
         .unwrap_or(0);
-    let target_tab_y = (HEADER_HEIGHT + 10 + active_idx as i32 * 38) as f32;
+    let rows_y0 = HEADER_HEIGHT + 6;
+    let target_tab_y = (rows_y0 + active_idx as i32 * SIDEBAR_ROW_STEP) as f32;
     state.settings.anim_tab_y += (target_tab_y - state.settings.anim_tab_y) * 0.55;
     if (target_tab_y - state.settings.anim_tab_y).abs() < 0.5 {
         state.settings.anim_tab_y = target_tab_y;
     }
-    canvas.fill_rounded_rect_aa(
+    canvas.inner.fill_rounded_rect_aa(
         10,
         state.settings.anim_tab_y.round() as i32,
-        SIDEBAR_WIDTH - 16,
-        32,
-        8,
+        SIDEBAR_WIDTH - 12,
+        SIDEBAR_ROW_H,
+        7,
         [accent[0], accent[1], accent[2], 235],
     );
 
     for (i, tab) in SettingsTab::ALL.iter().enumerate() {
-        let ty = HEADER_HEIGHT + 10 + i as i32 * 38;
+        let ty = rows_y0 + i as i32 * SIDEBAR_ROW_STEP;
         let tab_rect = Rectangle::new(
             (wx + 10, wy + ty).into(),
-            (SIDEBAR_WIDTH - 16, 32).into(),
+            (SIDEBAR_WIDTH - 12, SIDEBAR_ROW_H).into(),
         );
         let is_selected = state.settings.active_tab == *tab;
         let hovered = rect_contains(tab_rect, pointer_x, pointer_y);
         if !is_selected && hovered {
-            canvas.fill_rounded_rect_aa(10, ty, SIDEBAR_WIDTH - 16, 32, 8, [255, 255, 255, 22]);
+            canvas.inner.fill_rounded_rect_aa(10, ty, SIDEBAR_WIDTH - 12, SIDEBAR_ROW_H, 7, pal.pill_hover());
         }
-        if is_selected {
-            canvas.draw_text_bold_raw(20, ty + 8, tab.title(), 13.0, contrast_fg(accent));
-        } else {
-            canvas.draw_text_px(20, ty + 8, tab.title(), 13.0, [232, 234, 246, 255]);
-        }
+        crate::icons::draw_settings_badge(&mut canvas.inner, 18, ty + 5, 20, tab.glyph());
+        let label_fg = if is_selected { contrast_fg(accent) } else { fg_prim };
+        let label = canvas.inner.ellipsize(tab.title(), 13.0, SIDEBAR_WIDTH - 62);
+        canvas.inner.draw_text_px(46, ty + 8, &label, 13.0, label_fg);
         state
             .settings
             .hit_regions
@@ -1123,48 +1169,199 @@ pub fn render_settings_elements(
 
     match state.settings.active_tab {
         SettingsTab::Appearance => {
-            canvas.draw_text_bold_px(
-                content_x,
-                cy,
-                "Appearance, Dock & Animations",
-                16.0,
-                [accent[0], accent[1], accent[2], 255],
-            );
-            cy += 30;
+            let right = content_x + CARD_W - 12;
+            cy -= 4;
 
-            // Row 1: 2 balanced Desktop / Workspace toggles (248px each + 10px gap = 506px)
-            let ws_rect = Rectangle::new((wx + content_x, wy + cy).into(), (248, 36).into());
-            draw_setting_button(&mut canvas, content_x, cy, 248, 36, "Workspaces", state.panel.show_workspaces, accent);
-            state.settings.hit_regions.push((ws_rect, SettingsAction::ToggleShowWorkspaces));
+            // ---------------- Appearance ----------------
+            section_label(&mut canvas, content_x, cy, "Appearance");
+            cy += 18;
+            card_bg(&mut canvas, content_x, cy, CARD_W, ROW_H * 3);
 
-            let ic_rect = Rectangle::new((wx + content_x + 258, wy + cy).into(), (248, 36).into());
-            draw_setting_button(&mut canvas, content_x + 258, cy, 248, 36, "Desktop Icons", state.overlays.show_desktop_icons, accent);
-            state.settings.hit_regions.push((ic_rect, SettingsAction::ToggleDesktopIcons));
-            cy += 42;
-
-            // Row 2: Minimize Animation Effect Selector (Magic Lamp Genie / ScaleGlide / Off)
-            let min_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 36).into());
-            let min_lbl = format!(
-                "Minimize Effect:   {}   (click to cycle)",
-                state.animations.minimize_effect.label()
-            );
-            draw_setting_button(
+            row_label(&mut canvas, content_x, cy, "Theme");
+            let segs = segmented_control(
                 &mut canvas,
-                content_x,
+                right,
                 cy,
-                506,
-                36,
-                &min_lbl,
-                state.animations.enabled,
-                accent,
+                84,
+                &["Dark", "Light"],
+                if state.panel.light_mode { 1 } else { 0 },
+                pointer_local(pointer_x, pointer_y, wx, wy),
             );
-            state
-                .settings
-                .hit_regions
-                .push((min_rect, SettingsAction::CycleMinimizeEffect));
-            cy += 42;
+            for (seg, light) in segs.into_iter().zip([false, true]) {
+                state.settings.hit_regions.push((to_global(seg, wx, wy), SettingsAction::SetLightMode(light)));
+            }
+            card_separator(&mut canvas, content_x, cy + ROW_H, CARD_W);
+            cy += ROW_H;
 
-            // Row 3: Auto Refresh Sync Info + Animation Speed Controls
+            row_label(&mut canvas, content_x, cy, "Style");
+            let is_glass = state.panel.appearance_mode == crate::panel::AppearanceMode::GlassBlur;
+            let segs = segmented_control(
+                &mut canvas,
+                right,
+                cy,
+                96,
+                &["Material 3", "Glass"],
+                if is_glass { 1 } else { 0 },
+                pointer_local(pointer_x, pointer_y, wx, wy),
+            );
+            for (seg, mode) in segs.into_iter().zip([
+                crate::panel::AppearanceMode::Material3Expressive,
+                crate::panel::AppearanceMode::GlassBlur,
+            ]) {
+                state.settings.hit_regions.push((to_global(seg, wx, wy), SettingsAction::SetAppearanceMode(mode)));
+            }
+            card_separator(&mut canvas, content_x, cy + ROW_H, CARD_W);
+            cy += ROW_H;
+
+            row_label(&mut canvas, content_x, cy, "Accent Color");
+            let n = ACCENT_PRESETS.len() as i32;
+            for (idx, (_, rgb, _)) in ACCENT_PRESETS.iter().enumerate() {
+                let dot_cx = right - 9 - (n - 1 - idx as i32) * 26;
+                let dot_cy = cy + ROW_H / 2;
+                if !state.panel.dynamic_accent && state.panel.accent_preset == idx {
+                    canvas.inner.fill_circle_aa(dot_cx as f32, dot_cy as f32, 10.5, [rgb[0], rgb[1], rgb[2], 150]);
+                    canvas.inner.fill_circle_aa(dot_cx as f32, dot_cy as f32, 9.0, if pal.light_mode { [255, 255, 255, 255] } else { [28, 30, 42, 255] });
+                }
+                canvas.inner.fill_circle_aa(dot_cx as f32, dot_cy as f32, 7.0, [rgb[0], rgb[1], rgb[2], 255]);
+                let hit = Rectangle::new((wx + dot_cx - 13, wy + cy).into(), (26, ROW_H).into());
+                state.settings.hit_regions.push((hit, SettingsAction::SelectAccent(idx)));
+            }
+            cy += ROW_H + 14;
+
+            // ---------------- Wallpaper ----------------
+            section_label(&mut canvas, content_x, cy, "Wallpaper");
+            cy += 18;
+            let has_custom = crate::desktop::custom_wallpaper_path().is_some_and(|p| p.is_file());
+            let mut choices: Vec<(&'static str, &'static str)> = crate::desktop::BuiltinWallpaper::ALL
+                .iter()
+                .map(|w| (w.key(), w.label()))
+                .collect();
+            if has_custom {
+                choices.push(("custom", "Custom"));
+            }
+            // Empty selection = automatic (custom image if present, otherwise Aurora).
+            let active_key = match state.panel.wallpaper.as_str() {
+                "" if has_custom => "custom",
+                "" => "aurora",
+                k => k,
+            };
+            let (thumb_w, thumb_h, thumb_gap) = (60, 38, 8);
+            let card_h = 14 + thumb_h + 22;
+            card_bg(&mut canvas, content_x, cy, CARD_W, card_h);
+            let n = choices.len() as i32;
+            let row_w = n * thumb_w + (n - 1) * thumb_gap;
+            let mut tx = content_x + (CARD_W - row_w) / 2;
+            let ty = cy + 12;
+            let ptr = pointer_local(pointer_x, pointer_y, wx, wy);
+            for (key, label) in choices {
+                let selected = key == active_key;
+                let hovered = local_contains((tx - 3, ty - 3, thumb_w + 6, thumb_h + 20), ptr);
+                if selected {
+                    canvas.inner.fill_rounded_rect_aa(tx - 3, ty - 3, thumb_w + 6, thumb_h + 6, 9, [accent[0], accent[1], accent[2], 255]);
+                } else if hovered {
+                    canvas.inner.fill_rounded_rect_aa(tx - 3, ty - 3, thumb_w + 6, thumb_h + 6, 9, pal.pill_hover());
+                }
+                match crate::desktop::wallpaper_thumbnail(key, thumb_w, thumb_h) {
+                    Some(px) => blit_rounded_rgba(&mut canvas.inner, tx, ty, thumb_w, thumb_h, 6, &px),
+                    None => canvas.inner.fill_rounded_rect_aa(tx, ty, thumb_w, thumb_h, 6, pal.pill_hover()),
+                }
+                let lw = canvas.measure_text_px(label, 11.0);
+                let lfg = if selected { fg_prim } else { fg_sec };
+                canvas.inner.draw_text_px(tx + (thumb_w - lw) / 2, ty + thumb_h + 6, label, 11.0, lfg);
+                let hit = Rectangle::new((wx + tx - 3, wy + ty - 3).into(), (thumb_w + 6, thumb_h + 22).into());
+                state.settings.hit_regions.push((hit, SettingsAction::SetWallpaper(key)));
+                tx += thumb_w + thumb_gap;
+            }
+            cy += card_h + 14;
+
+            // ---------------- Desktop & Dock ----------------
+            section_label(&mut canvas, content_x, cy, "Desktop & Dock");
+            cy += 18;
+            card_bg(&mut canvas, content_x, cy, CARD_W, ROW_H * 5);
+
+            let tb_h = state.panel.topbar_h();
+            let tb_norm = ((tb_h - 24) as f64 / 24.0).clamp(0.0, 1.0);
+            slider_row(
+                &mut canvas,
+                &mut state.settings,
+                (content_x, cy, wx, wy),
+                "Menu Bar Height",
+                &format!("{} px", tb_h),
+                tb_norm,
+                accent,
+                SliderKind::TopbarHeight,
+                SettingsAction::AdjustTopbarHeight(-2),
+                SettingsAction::AdjustTopbarHeight(2),
+            );
+            card_separator(&mut canvas, content_x, cy + ROW_H, CARD_W);
+            cy += ROW_H;
+
+            let dk_sz = state.panel.dock_icon_sz();
+            let dk_norm = ((dk_sz - 28) as f64 / 36.0).clamp(0.0, 1.0);
+            slider_row(
+                &mut canvas,
+                &mut state.settings,
+                (content_x, cy, wx, wy),
+                "Dock Size",
+                &format!("{} px", dk_sz),
+                dk_norm,
+                accent,
+                SliderKind::DockIconSize,
+                SettingsAction::AdjustDockIconSize(-2),
+                SettingsAction::AdjustDockIconSize(2),
+            );
+            card_separator(&mut canvas, content_x, cy + ROW_H, CARD_W);
+            cy += ROW_H;
+
+            let toggles = [
+                ("Automatically Hide the Dock", state.panel.dock_autohide, SettingsAction::ToggleDockAutohide),
+                ("Show Desktop Icons", state.overlays.show_desktop_icons, SettingsAction::ToggleDesktopIcons),
+                ("Show Desktops in Menu Bar", state.panel.show_workspaces, SettingsAction::ToggleShowWorkspaces),
+            ];
+            let toggle_count = toggles.len();
+            for (ti, (label, on, action)) in toggles.into_iter().enumerate() {
+                row_label(&mut canvas, content_x, cy, label);
+                toggle_right(&mut canvas, label, right, cy, on, accent);
+                let hit = Rectangle::new((wx + content_x, wy + cy).into(), (CARD_W, ROW_H).into());
+                state.settings.hit_regions.push((hit, action));
+                if ti + 1 < toggle_count {
+                    card_separator(&mut canvas, content_x, cy + ROW_H, CARD_W);
+                }
+                cy += ROW_H;
+            }
+            cy += 14;
+
+            // ---------------- Animations ----------------
+            section_label(&mut canvas, content_x, cy, "Animations");
+            cy += 18;
+            card_bg(&mut canvas, content_x, cy, CARD_W, ROW_H * 2);
+
+            row_label(&mut canvas, content_x, cy, "Minimize Effect");
+            let effects = [
+                crate::animation::MinimizeEffect::MagicLamp,
+                crate::animation::MinimizeEffect::ScaleGlide,
+                crate::animation::MinimizeEffect::Off,
+            ];
+            let sel = effects
+                .iter()
+                .position(|e| *e == state.animations.minimize_effect)
+                .unwrap_or(0);
+            let effect_labels = effects.map(|e| e.label());
+            let segs = segmented_control(
+                &mut canvas,
+                right,
+                cy,
+                72,
+                &effect_labels,
+                sel,
+                pointer_local(pointer_x, pointer_y, wx, wy),
+            );
+            for (seg, effect) in segs.into_iter().zip(effects) {
+                state.settings.hit_regions.push((to_global(seg, wx, wy), SettingsAction::SetMinimizeEffect(effect)));
+            }
+            card_separator(&mut canvas, content_x, cy + ROW_H, CARD_W);
+            cy += ROW_H;
+
             let max_refresh_mhz = state
                 .space
                 .outputs()
@@ -1172,225 +1369,37 @@ pub fn render_settings_elements(
                 .map(|m| m.refresh)
                 .max()
                 .unwrap_or(60_000);
-            let sync_lbl = if max_refresh_mhz >= 120_000 {
-                format!("Animations: 120 FPS ({:.0}Hz)", max_refresh_mhz as f64 / 1000.0)
-            } else {
-                format!("Animations: 60 FPS ({:.0}Hz)", max_refresh_mhz as f64 / 1000.0)
-            };
-            canvas.fill_rounded_rect_aa(content_x, cy, 248, 34, 10, [30, 33, 46, 235]);
-            canvas.draw_text_px(content_x + 12, cy + 9, &sync_lbl, 12.5, [215, 224, 245, 255]);
+            row_label(&mut canvas, content_x, cy, "Animation Speed");
+            let sync_lbl = format!("Synced to {:.0} Hz", max_refresh_mhz as f64 / 1000.0);
+            let lw = canvas.measure_text_px("Animation Speed", 13.0);
+            canvas.inner.draw_text_px(content_x + 14 + lw + 10, cy + (ROW_H - 12) / 2, &sync_lbl, 11.5, fg_sec);
+            let (minus, plus) = stepper(&mut canvas, right, cy);
+            let spd_txt = format!("{:.2}×", state.animations.speed);
+            let sw = canvas.measure_text_px(&spd_txt, 12.5);
+            canvas.inner.draw_text_px(minus.0 - 10 - sw, cy + (ROW_H - 13) / 2, &spd_txt, 12.5, fg_prim);
+            state.settings.hit_regions.push((to_global(minus, wx, wy), SettingsAction::AdjustAnimSpeed(-0.25)));
+            state.settings.hit_regions.push((to_global(plus, wx, wy), SettingsAction::AdjustAnimSpeed(0.25)));
+            cy += ROW_H + 14;
 
-            let spd_txt = format!("Speed: {:.2}x", state.animations.speed);
-            canvas.draw_text_px(content_x + 262, cy + 9, &spd_txt, 13.0, [225, 228, 245, 255]);
-            let s_dec = Rectangle::new((wx + content_x + 426, wy + cy + 1).into(), (34, 32).into());
-            canvas.fill_rounded_rect_aa(content_x + 426, cy + 1, 34, 32, 8, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 439, cy + 8, "-", 14.0, [240, 242, 252, 255]);
-            state.settings.hit_regions.push((s_dec, SettingsAction::AdjustAnimSpeed(-0.25)));
-
-            let s_inc = Rectangle::new((wx + content_x + 468, wy + cy + 1).into(), (34, 32).into());
-            canvas.fill_rounded_rect_aa(content_x + 468, cy + 1, 34, 32, 8, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 480, cy + 8, "+", 14.0, [240, 242, 252, 255]);
-            state.settings.hit_regions.push((s_inc, SettingsAction::AdjustAnimSpeed(0.25)));
-            cy += 40;
-
-            // Row 4: Appearance Mode Switcher (Material 3 Expressive vs Glass / Blur)
-            canvas.draw_text_px(content_x, cy, "Appearance Mode", 12.5, [215, 220, 238, 255]);
-            cy += 18;
-            let is_m3e = state.panel.appearance_mode
-                == crate::panel::AppearanceMode::Material3Expressive;
-            let is_glass =
-                state.panel.appearance_mode == crate::panel::AppearanceMode::GlassBlur;
-
-            let m3e_rect = Rectangle::new((wx + content_x, wy + cy).into(), (248, 34).into());
-            draw_setting_button(
-                &mut canvas,
-                content_x,
-                cy,
-                248,
-                34,
-                "Material 3 Expressive",
-                is_m3e,
-                accent,
-            );
-            state.settings.hit_regions.push((
-                m3e_rect,
-                SettingsAction::SetAppearanceMode(
-                    crate::panel::AppearanceMode::Material3Expressive,
-                ),
-            ));
-
-            let glass_rect =
-                Rectangle::new((wx + content_x + 258, wy + cy).into(), (248, 34).into());
-            draw_setting_button(
-                &mut canvas,
-                content_x + 258,
-                cy,
-                248,
-                34,
-                "Glass / Blur",
-                is_glass,
-                accent,
-            );
-            state.settings.hit_regions.push((
-                glass_rect,
-                SettingsAction::SetAppearanceMode(crate::panel::AppearanceMode::GlassBlur),
-            ));
-            cy += 40;
-
-            // Row 5: Theme Mode Switcher (Dark Mode vs Light Mode)
-            canvas.draw_text_px(content_x, cy, "Theme", 12.5, [215, 220, 238, 255]);
-            cy += 18;
-            let dark_rect = Rectangle::new((wx + content_x, wy + cy).into(), (248, 34).into());
-            draw_setting_button(
-                &mut canvas,
-                content_x,
-                cy,
-                248,
-                34,
-                "Dark Mode",
-                !state.panel.light_mode,
-                accent,
-            );
-            state
-                .settings
-                .hit_regions
-                .push((dark_rect, SettingsAction::SetLightMode(false)));
-
-            let light_rect =
-                Rectangle::new((wx + content_x + 258, wy + cy).into(), (248, 34).into());
-            draw_setting_button(
-                &mut canvas,
-                content_x + 258,
-                cy,
-                248,
-                34,
-                "Light Mode",
-                state.panel.light_mode,
-                accent,
-            );
-            state
-                .settings
-                .hit_regions
-                .push((light_rect, SettingsAction::SetLightMode(true)));
-            cy += 40;
-
-            // Row 6: Circular Accent Color Swatch Dots with Active Ring
-            canvas.draw_text_px(content_x, cy, "Accent Color", 12.5, [215, 220, 238, 255]);
-            cy += 18;
-            canvas.fill_rounded_rect_aa(content_x, cy - 4, 506, 36, 10, [255, 255, 255, 16]);
-            for (idx, (name, rgb, _)) in ACCENT_PRESETS.iter().enumerate() {
-                let bx = content_x + 14 + idx as i32 * 82;
-                let preset_rect = Rectangle::new((wx + bx - 4, wy + cy).into(), (78, 28).into());
-                let dot_cx = (bx + 12) as f32;
-                let dot_cy = (cy + 14) as f32;
-                if !state.panel.dynamic_accent && state.panel.accent_preset == idx {
-                    let ring_col = if state.panel.light_mode {
-                        [22, 26, 38, 235]
-                    } else {
-                        [255, 255, 255, 235]
-                    };
-                    let inner_ring = if state.panel.light_mode {
-                        [240, 244, 252, 255]
-                    } else {
-                        [24, 26, 36, 255]
-                    };
-                    canvas.fill_circle_aa(dot_cx, dot_cy, 11.5, ring_col);
-                    canvas.fill_circle_aa(dot_cx, dot_cy, 9.5, inner_ring);
-                }
-                canvas.fill_circle_aa(dot_cx, dot_cy, 8.0, [rgb[0], rgb[1], rgb[2], 255]);
-                canvas.draw_text_px(bx + 26, cy + 7, name, 11.5, [232, 236, 248, 255]);
-                state.settings.hit_regions.push((preset_rect, SettingsAction::SelectAccent(idx)));
-            }
-            cy += 38;
-
-            // Row 7: Topbar Height & Dock Icon Size Live Sliders + Reset Defaults
-            let tb_h = state.panel.topbar_h();
-            let tb_lbl = format!("Topbar Height: {} px", tb_h);
-            canvas.draw_text_px(content_x, cy, &tb_lbl, 12.0, [215, 220, 238, 255]);
-            let tb_dec = Rectangle::new((wx + content_x + 150, wy + cy - 2).into(), (24, 20).into());
-            canvas.fill_rounded_rect_aa(content_x + 150, cy - 2, 24, 20, 5, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 158, cy, "-", 12.5, [240, 242, 252, 255]);
-            state.settings.hit_regions.push((tb_dec, SettingsAction::AdjustTopbarHeight(-2)));
-
-            let tb_track_x = content_x + 180;
-            let tb_track_w = 292;
-            canvas.fill_rounded_rect_aa(tb_track_x, cy + 4, tb_track_w, 8, 4, [28, 30, 44, 255]);
-            let tb_norm = ((tb_h - 24) as f64 / 24.0).clamp(0.0, 1.0);
-            let tb_fill = (tb_norm * tb_track_w as f64).round() as i32;
-            if tb_fill > 2 {
-                canvas.fill_rounded_rect_aa(tb_track_x, cy + 4, tb_fill.max(6), 8, 4, [accent[0], accent[1], accent[2], 255]);
-            }
-            let tb_knob = (tb_track_x + tb_fill.clamp(5, tb_track_w - 5)) as f32;
-            canvas.fill_circle_aa(tb_knob, (cy + 8) as f32, 6.5, [248, 250, 255, 255]);
-            state.settings.slider_tracks.push((
-                Rectangle::new((wx + tb_track_x, wy + cy - 2).into(), (tb_track_w, 22).into()),
-                SliderKind::TopbarHeight,
-            ));
-
-            let tb_inc = Rectangle::new((wx + content_x + 480, wy + cy - 2).into(), (24, 20).into());
-            canvas.fill_rounded_rect_aa(content_x + 480, cy - 2, 24, 20, 5, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 487, cy, "+", 12.5, [240, 242, 252, 255]);
-            state.settings.hit_regions.push((tb_inc, SettingsAction::AdjustTopbarHeight(2)));
-            cy += 26;
-
-            let dk_sz = state.panel.dock_icon_sz();
-            let dk_lbl = format!("Dock Icons: {} px", dk_sz);
-            canvas.draw_text_px(content_x, cy, &dk_lbl, 12.0, [215, 220, 238, 255]);
-            let dk_dec = Rectangle::new((wx + content_x + 150, wy + cy - 2).into(), (24, 20).into());
-            canvas.fill_rounded_rect_aa(content_x + 150, cy - 2, 24, 20, 5, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 158, cy, "-", 12.5, [240, 242, 252, 255]);
-            state.settings.hit_regions.push((dk_dec, SettingsAction::AdjustDockIconSize(-2)));
-
-            canvas.fill_rounded_rect_aa(tb_track_x, cy + 4, tb_track_w, 8, 4, [28, 30, 44, 255]);
-            let dk_norm = ((dk_sz - 28) as f64 / 36.0).clamp(0.0, 1.0);
-            let dk_fill = (dk_norm * tb_track_w as f64).round() as i32;
-            if dk_fill > 2 {
-                canvas.fill_rounded_rect_aa(tb_track_x, cy + 4, dk_fill.max(6), 8, 4, [accent[0], accent[1], accent[2], 255]);
-            }
-            let dk_knob = (tb_track_x + dk_fill.clamp(5, tb_track_w - 5)) as f32;
-            canvas.fill_circle_aa(dk_knob, (cy + 8) as f32, 6.5, [248, 250, 255, 255]);
-            state.settings.slider_tracks.push((
-                Rectangle::new((wx + tb_track_x, wy + cy - 2).into(), (tb_track_w, 22).into()),
-                SliderKind::DockIconSize,
-            ));
-
-            let dk_inc = Rectangle::new((wx + content_x + 480, wy + cy - 2).into(), (24, 20).into());
-            canvas.fill_rounded_rect_aa(content_x + 480, cy - 2, 24, 20, 5, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 487, cy, "+", 12.5, [240, 242, 252, 255]);
-            state.settings.hit_regions.push((dk_inc, SettingsAction::AdjustDockIconSize(2)));
-            cy += 26;
-
-            // Row 8: Dock Autohide + Reset Panel Defaults + Reload Wallpaper
-            let ah_rect = Rectangle::new((wx + content_x, wy + cy).into(), (160, 26).into());
-            draw_setting_button(&mut canvas, content_x, cy, 160, 26, "Dock Autohide", state.panel.dock_autohide, accent);
-            state.settings.hit_regions.push((ah_rect, SettingsAction::ToggleDockAutohide));
-
-            let rst_rect = Rectangle::new((wx + content_x + 168, wy + cy).into(), (165, 26).into());
-            canvas.fill_rounded_rect_aa(content_x + 168, cy, 165, 26, 6, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 180, cy + 6, "Reset Defaults (32/44)", 11.5, [235, 238, 250, 255]);
-            state.settings.hit_regions.push((rst_rect, SettingsAction::ResetPanelDefaults));
-
-            let wp_rect = Rectangle::new((wx + content_x + 341, wy + cy).into(), (165, 26).into());
-            canvas.fill_rounded_rect_aa(content_x + 341, cy, 165, 26, 6, [38, 38, 58, 255]);
-            canvas.draw_text_px(content_x + 356, cy + 6, "Reload Wallpaper", 11.5, [235, 238, 250, 255]);
-            state.settings.hit_regions.push((wp_rect, SettingsAction::ReloadWallpaper));
+            // Footer actions (right-aligned)
+            let b2_w = 132;
+            let b1_w = 132;
+            let b2_x = content_x + CARD_W - b2_w;
+            let b1_x = b2_x - 8 - b1_w;
+            let ptr = pointer_local(pointer_x, pointer_y, wx, wy);
+            push_button(&mut canvas, &mut state.settings, (b1_x, cy, b1_w, 26), (wx, wy), ptr, "Reload Wallpaper", SettingsAction::ReloadWallpaper);
+            push_button(&mut canvas, &mut state.settings, (b2_x, cy, b2_w, 26), (wx, wy), ptr, "Restore Defaults", SettingsAction::ResetPanelDefaults);
         }
 
         SettingsTab::Displays => {
-            canvas.draw_text_px(
-                content_x,
-                cy,
-                "Displays & Multi-Monitor Arrangement",
-                15.0,
-                [accent[0], accent[1], accent[2], 255],
-            );
+            section_label(&mut canvas, content_x, cy, "Arrangement");
             cy += 24;
 
             let outputs: Vec<Output> = state.space.outputs().cloned().collect();
             let multi_lbl = if outputs.len() > 1 {
-                format!("Multi-Monitor Active ({} displays detected)", outputs.len())
+                format!("{} displays connected", outputs.len())
             } else {
-                "Single Display Mode (1 display detected)".to_string()
+                "1 display connected".to_string()
             };
             canvas.fill_rounded_rect_aa(
                 content_x,
@@ -1434,7 +1443,7 @@ pub fn render_settings_elements(
 
                 canvas.fill_rounded_rect_aa(content_x, cy, 506, card_h, 8, [28, 28, 44, 245]);
                 let title = format!(
-                    "Monitor #{}: {}  ({}x{} @ {:.0}Hz, Pos +{},+{})",
+                    "Display {}: {}  ·  {}×{} @ {:.0} Hz  ·  at {}, {}",
                     idx + 1,
                     out.name(),
                     geo.size.w,
@@ -1445,7 +1454,7 @@ pub fn render_settings_elements(
                 );
                 canvas.draw_text_px(content_x + 14, cy + 10, &title, 13.0, [238, 240, 252, 255]);
 
-                canvas.draw_text_px(content_x + 14, cy + 44, "UI Scale:", 12.0, [175, 180, 205, 255]);
+                canvas.draw_text_px(content_x + 14, cy + 44, "Scale", 12.0, [175, 180, 205, 255]);
                 for (si, s_val) in [1.0, 1.25, 1.5, 2.0].into_iter().enumerate() {
                     let sx = content_x + 96 + si as i32 * 76;
                     let s_rect = Rectangle::new((wx + sx, wy + cy + 38).into(), (68, 28).into());
@@ -1469,7 +1478,7 @@ pub fn render_settings_elements(
                     if has_multi_res {
                         let res_rect = Rectangle::new((wx + content_x + 14, wy + ry).into(), (228, 28).into());
                         canvas.fill_rounded_rect_aa(content_x + 14, ry, 228, 28, 6, [44, 44, 66, 255]);
-                        let r_lbl = format!("Resolution: {}x{}  >", geo.size.w, geo.size.h);
+                        let r_lbl = format!("Resolution: {}×{}", geo.size.w, geo.size.h);
                         canvas.draw_text_px(content_x + 24, ry + 7, &r_lbl, 11.5, [234, 238, 250, 255]);
                         state
                             .settings
@@ -1480,7 +1489,7 @@ pub fn render_settings_elements(
                         let hx = if has_multi_res { content_x + 254 } else { content_x + 14 };
                         let hz_rect = Rectangle::new((wx + hx, wy + ry).into(), (238, 28).into());
                         canvas.fill_rounded_rect_aa(hx, ry, 238, 28, 6, [44, 44, 66, 255]);
-                        let h_lbl = format!("Refresh Rate: {:.0} Hz  >", refresh_hz);
+                        let h_lbl = format!("Refresh Rate: {:.0} Hz", refresh_hz);
                         canvas.draw_text_px(hx + 12, ry + 7, &h_lbl, 11.5, [234, 238, 250, 255]);
                         state
                             .settings
@@ -1497,7 +1506,7 @@ pub fn render_settings_elements(
                 canvas.draw_text_px(
                     content_x + 16,
                     cy + 9,
-                    "Swap Left / Right Monitor Order",
+                    "Swap Display Order",
                     13.0,
                     [238, 240, 252, 255],
                 );
@@ -1511,32 +1520,26 @@ pub fn render_settings_elements(
             // Night Light (Warm Color Temperature 2700K - 6500K)
             let nl_btn = Rectangle::new((wx + content_x, wy + cy).into(), (240, 32).into());
             let nl_lbl = if state.panel.night_light_enabled {
-                format!("Night Light: ON ({}K)", state.panel.night_light_temp)
+                format!("Night Light: On · {} K", state.panel.night_light_temp)
             } else {
-                format!("Night Light: OFF ({}K)", state.panel.night_light_temp)
+                format!("Night Light: Off · {} K", state.panel.night_light_temp)
             };
             draw_setting_button(&mut canvas, content_x, cy, 240, 32, &nl_lbl, state.panel.night_light_enabled, accent);
             state.settings.hit_regions.push((nl_btn, SettingsAction::ToggleNightLight));
 
             let nl_dec = Rectangle::new((wx + content_x + 250, wy + cy).into(), (122, 32).into());
             canvas.fill_rounded_rect_aa(content_x + 250, cy, 122, 32, 6, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 266, cy + 8, "-300K (Warmer)", 11.5, [238, 240, 252, 255]);
+            canvas.draw_text_px(content_x + 266, cy + 8, "Warmer", 11.5, [238, 240, 252, 255]);
             state.settings.hit_regions.push((nl_dec, SettingsAction::AdjustNightLightTemp(-300)));
 
             let nl_inc = Rectangle::new((wx + content_x + 380, wy + cy).into(), (126, 32).into());
             canvas.fill_rounded_rect_aa(content_x + 380, cy, 126, 32, 6, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 398, cy + 8, "+300K (Cooler)", 11.5, [238, 240, 252, 255]);
+            canvas.draw_text_px(content_x + 398, cy + 8, "Cooler", 11.5, [238, 240, 252, 255]);
             state.settings.hit_regions.push((nl_inc, SettingsAction::AdjustNightLightTemp(300)));
         }
 
         SettingsTab::Network => {
-            canvas.draw_text_px(
-                content_x,
-                cy,
-                "Wi-Fi & Network Connections",
-                15.0,
-                [accent[0], accent[1], accent[2], 255],
-            );
+            section_label(&mut canvas, content_x, cy, "Networks");
             cy += 28;
 
             canvas.draw_text_px(
@@ -1552,7 +1555,7 @@ pub fn render_settings_elements(
             canvas.draw_text_px(
                 content_x + 394,
                 cy,
-                "Refresh Scan",
+                "Scan",
                 12.5,
                 [accent[0], accent[1], accent[2], 255],
             );
@@ -1567,7 +1570,7 @@ pub fn render_settings_elements(
                 let title = format!("Password for {}:", target_ssid);
                 canvas.draw_text_px(content_x + 12, cy + 6, &title, 11.5, [226, 232, 248, 255]);
                 let masked = if pw_buf.is_empty() {
-                    "Type password and press Enter...".to_string()
+                    "Enter password".to_string()
                 } else {
                     "*".repeat(pw_buf.chars().count().min(28))
                 };
@@ -1590,7 +1593,7 @@ pub fn render_settings_elements(
                 canvas.draw_text_px(
                     content_x + 14,
                     cy + 22,
-                    "No Wi-Fi networks listed yet. Click 'Refresh Scan' above.",
+                    "No networks found. Click Scan to search again.",
                     13.0,
                     [165, 170, 195, 255],
                 );
@@ -1639,20 +1642,14 @@ pub fn render_settings_elements(
         }
 
         SettingsTab::Bluetooth => {
-            canvas.draw_text_px(
-                content_x,
-                cy,
-                "Bluetooth Adapter & Devices",
-                15.0,
-                [accent[0], accent[1], accent[2], 255],
-            );
+            section_label(&mut canvas, content_x, cy, "Devices");
             cy += 30;
 
             let pwr_rect = Rectangle::new((wx + content_x, wy + cy).into(), (340, 34).into());
             let pwr_lbl = if state.settings.bt_powered {
-                "Bluetooth Adapter Power:  Enabled"
+                "Bluetooth: On"
             } else {
-                "Bluetooth Adapter Power:  Disabled"
+                "Bluetooth: Off"
             };
             draw_setting_button(
                 &mut canvas,
@@ -1674,7 +1671,7 @@ pub fn render_settings_elements(
             canvas.draw_text_px(
                 content_x + 376,
                 cy + 9,
-                "Scan Devices",
+                "Scan",
                 13.0,
                 [accent[0], accent[1], accent[2], 255],
             );
@@ -1692,7 +1689,7 @@ pub fn render_settings_elements(
                 canvas.draw_text_px(
                     content_x + 14,
                     cy + 20,
-                    "No paired Bluetooth devices found. Click 'Scan Devices' above.",
+                    "No devices found. Click Scan to search again.",
                     13.0,
                     [165, 170, 195, 255],
                 );
@@ -1716,19 +1713,13 @@ pub fn render_settings_elements(
         }
 
         SettingsTab::Sound => {
-            canvas.draw_text_px(
-                content_x,
-                cy,
-                "Sound, Master Output & Microphone",
-                15.0,
-                [accent[0], accent[1], accent[2], 255],
-            );
+            section_label(&mut canvas, content_x, cy, "Output & Input");
             cy += 32;
 
             canvas.draw_text_px(
                 content_x,
                 cy,
-                &format!("Active Audio Device: {}", state.settings.audio_sink_name),
+                &format!("Output Device: {}", state.settings.audio_sink_name),
                 13.0,
                 [195, 200, 222, 255],
             );
@@ -1736,9 +1727,9 @@ pub fn render_settings_elements(
 
             // Master Output Volume Slider
             let out_lbl = format!(
-                "Master Output Volume:  {}% {}",
+                "Output Volume: {}% {}",
                 state.panel.volume_percent,
-                if state.panel.volume_muted { "(MUTED)" } else { "" }
+                if state.panel.volume_muted { "(Muted)" } else { "" }
             );
             canvas.draw_text_px(content_x, cy, &out_lbl, 14.0, [238, 240, 252, 255]);
             cy += 24;
@@ -1766,7 +1757,7 @@ pub fn render_settings_elements(
                 .push((out_track, SliderKind::OutputVol));
 
             let mute_rect = Rectangle::new((wx + content_x + 396, wy + cy).into(), (110, 28).into());
-            let mute_lbl = if state.panel.volume_muted { "Unmute" } else { "Mute Out" };
+            let mute_lbl = if state.panel.volume_muted { "Unmute" } else { "Mute" };
             canvas.fill_rounded_rect_aa(content_x + 396, cy, 110, 28, 5, [48, 48, 72, 255]);
             canvas.draw_text_px(content_x + 414, cy + 6, mute_lbl, 12.5, [238, 240, 252, 255]);
             state
@@ -1777,9 +1768,9 @@ pub fn render_settings_elements(
 
             // Microphone Input Volume Slider
             let mic_lbl = format!(
-                "Microphone Input Level:  {}% {}",
+                "Input Level: {}% {}",
                 state.settings.mic_volume,
-                if state.settings.mic_muted { "(MUTED)" } else { "" }
+                if state.settings.mic_muted { "(Muted)" } else { "" }
             );
             canvas.draw_text_px(content_x, cy, &mic_lbl, 14.0, [238, 240, 252, 255]);
             cy += 24;
@@ -1822,7 +1813,7 @@ pub fn render_settings_elements(
                 canvas.draw_text_px(
                     content_x + 12,
                     cy + 10,
-                    "Using default PipeWire / PulseAudio sink",
+                    "Default output device",
                     12.5,
                     [168, 174, 200, 240],
                 );
@@ -1852,17 +1843,11 @@ pub fn render_settings_elements(
         }
 
         SettingsTab::MouseKeyboard => {
-            canvas.draw_text_px(
-                content_x,
-                cy,
-                "Mouse, Touchpad & Keyboard",
-                15.0,
-                [accent[0], accent[1], accent[2], 255],
-            );
+            section_label(&mut canvas, content_x, cy, "Pointer & Keyboard");
             cy += 30;
 
             let speed_label = format!(
-                "Pointer Speed / Sensitivity:   {:.2}x",
+                "Pointer Speed: {:.2}×",
                 state.pointer_sensitivity
             );
             canvas.draw_text_px(content_x, cy, &speed_label, 14.0, [235, 238, 250, 255]);
@@ -1911,9 +1896,9 @@ pub fn render_settings_elements(
 
             let nat_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 34).into());
             let nat_label = if state.natural_scroll {
-                "Natural Scrolling:   Enabled"
+                "Natural Scrolling: On"
             } else {
-                "Natural Scrolling:   Disabled"
+                "Natural Scrolling: Off"
             };
             draw_setting_button(
                 &mut canvas,
@@ -1933,9 +1918,9 @@ pub fn render_settings_elements(
 
             let accel_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 34).into());
             let accel_label = if state.pointer_accel_disabled {
-                "Mouse Acceleration:   Disabled (Flat / Raw)"
+                "Pointer Acceleration: Off"
             } else {
-                "Mouse Acceleration:   Enabled (Adaptive)"
+                "Pointer Acceleration: On"
             };
             draw_setting_button(
                 &mut canvas,
@@ -1955,7 +1940,7 @@ pub fn render_settings_elements(
 
             let kb_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 34).into());
             let kb_label = format!(
-                "Keyboard XKB Layout:   '{}'   (click to cycle us / pl / de / fr)",
+                "Keyboard Layout: {}",
                 state.settings.xkb_layout.to_uppercase()
             );
             draw_setting_button(&mut canvas, content_x, cy, 506, 34, &kb_label, true, accent);
@@ -1992,7 +1977,7 @@ pub fn render_settings_elements(
             canvas.draw_text_px(
                 content_x,
                 cy,
-                "Detected Input Devices (libinput / sysfs):",
+                "Input Devices",
                 13.0,
                 [accent[0], accent[1], accent[2], 255],
             );
@@ -2005,18 +1990,12 @@ pub fn render_settings_elements(
         }
 
         SettingsTab::DefaultApps => {
-            canvas.draw_text_px(
-                content_x,
-                cy,
-                "Startup & Default Applications",
-                15.0,
-                [accent[0], accent[1], accent[2], 255],
-            );
+            section_label(&mut canvas, content_x, cy, "Default Applications");
             cy += 32;
 
             let term_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 36).into());
             let term_lbl = format!(
-                "Default Terminal (Super+Return):   {}   (click to cycle)",
+                "Terminal: {}",
                 state.panel.default_terminal
             );
             draw_setting_button(&mut canvas, content_x, cy, 506, 36, &term_lbl, true, accent);
@@ -2028,7 +2007,7 @@ pub fn render_settings_elements(
 
             let br_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 36).into());
             let br_lbl = format!(
-                "Default Web Browser:   {}   (click to cycle)",
+                "Web Browser: {}",
                 state.panel.default_browser
             );
             draw_setting_button(&mut canvas, content_x, cy, 506, 36, &br_lbl, true, accent);
@@ -2040,7 +2019,7 @@ pub fn render_settings_elements(
 
             let fm_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 36).into());
             let fm_lbl = format!(
-                "Default File Manager:   {}   (click to cycle)",
+                "File Manager: {}",
                 state.panel.default_file_manager
             );
             draw_setting_button(&mut canvas, content_x, cy, 506, 36, &fm_lbl, true, accent);
@@ -2055,7 +2034,7 @@ pub fn render_settings_elements(
             canvas.draw_text_px(
                 content_x + 14,
                 cy + 10,
-                "Edit Session Autostart Script (~/.config/okay-de/autostart.sh)",
+                "Edit Login Items Script",
                 13.0,
                 [238, 240, 252, 255],
             );
@@ -2083,13 +2062,17 @@ pub fn render_settings_elements(
         }
 
         SettingsTab::SystemInfo => {
-            canvas.draw_text_px(
-                content_x,
-                cy,
-                "System Information",
-                15.0,
-                [accent[0], accent[1], accent[2], 255],
-            );
+            // "About This Mac"-style hero: brand mark, product name and version.
+            let hero_cx = content_x + CARD_W / 2;
+            crate::icons::draw_okay_logo(&mut canvas.inner, hero_cx as f32, (cy + 34) as f32, 32.0, accent);
+            let name_w = canvas.inner.measure_text_bold_px("OKay DE", 20.0);
+            canvas.inner.draw_text_bold_px(hero_cx - name_w / 2, cy + 74, "OKay DE", 20.0, fg_prim);
+            let ver = "Version 0.2.0";
+            let ver_w = canvas.measure_text_px(ver, 12.0);
+            canvas.inner.draw_text_px(hero_cx - ver_w / 2, cy + 100, ver, 12.0, fg_sec);
+            cy += 124;
+
+            section_label(&mut canvas, content_x, cy, "This Computer");
             cy += 26;
 
             let outputs_summary: String = state
@@ -2103,15 +2086,15 @@ pub fn render_settings_elements(
                 .join(", ");
 
             let rows = [
-                ("Desktop Environment", "OKay DE 0.2.0 (Smithay 0.7.0 / Wayland)"),
+                ("Desktop", "OKay DE 0.2.0 (Smithay 0.7.0 / Wayland)"),
                 ("Operating System", &state.settings.os_name),
-                ("Linux Kernel", &state.settings.kernel_ver),
-                ("Processor (CPU)", &state.settings.cpu_model),
+                ("Kernel", &state.settings.kernel_ver),
+                ("Processor", &state.settings.cpu_model),
                 ("System Load", &state.settings.cpu_load),
-                ("Graphics (GPU)", &state.settings.gpu_renderer),
-                ("Memory (RAM)", &state.settings.ram_summary),
-                ("Root Disk Usage", &state.settings.disk_summary),
-                ("Active Monitors", &outputs_summary),
+                ("Graphics", &state.settings.gpu_renderer),
+                ("Memory", &state.settings.ram_summary),
+                ("Startup Disk", &state.settings.disk_summary),
+                ("Displays", &outputs_summary),
             ];
 
             for (label, val) in rows {
@@ -2140,12 +2123,13 @@ pub fn render_settings_elements(
             // System Updates bar
             cy += 4;
             canvas.fill_rounded_rect_aa(content_x, cy, 506, 42, 8, [34, 38, 54, 245]);
-            let upd_txt = truncate_with_ellipsis(&canvas, &state.settings.update_status, 12.0, 260);
+            let upd_txt = truncate_with_ellipsis(&canvas, &state.settings.update_status, 12.0, 188);
             canvas.draw_text_px(content_x + 12, cy + 14, &upd_txt, 12.0, [226, 232, 248, 255]);
 
             let chk_rect = Rectangle::new((wx + content_x + 210, wy + cy + 7).into(), (92, 28).into());
             canvas.fill_rounded_rect_aa(content_x + 210, cy + 7, 92, 28, 6, [52, 56, 78, 255]);
-            canvas.draw_text_px(content_x + 218, cy + 14, "Check Git", 11.5, [238, 240, 252, 255]);
+            let chk_w = canvas.measure_text_px("Check Now", 11.5);
+            canvas.draw_text_px(content_x + 210 + (92 - chk_w) / 2, cy + 14, "Check Now", 11.5, [238, 240, 252, 255]);
             state
                 .settings
                 .hit_regions
@@ -2153,7 +2137,8 @@ pub fn render_settings_elements(
 
             let cp_rect = Rectangle::new((wx + content_x + 308, wy + cy + 7).into(), (86, 28).into());
             canvas.fill_rounded_rect_aa(content_x + 308, cy + 7, 86, 28, 6, [52, 56, 78, 255]);
-            canvas.draw_text_px(content_x + 318, cy + 14, "Copy Info", 11.5, [238, 240, 252, 255]);
+            let cp_w = canvas.measure_text_px("Copy Info", 11.5);
+            canvas.draw_text_px(content_x + 308 + (86 - cp_w) / 2, cy + 14, "Copy Info", 11.5, [238, 240, 252, 255]);
             state
                 .settings
                 .hit_regions
@@ -2168,10 +2153,11 @@ pub fn render_settings_elements(
                 6,
                 [accent[0], accent[1], accent[2], 235],
             );
+            let inst_w = canvas.measure_text_px("Update", 11.5);
             canvas.draw_text_raw(
-                content_x + 414,
+                content_x + 400 + (96 - inst_w) / 2,
                 cy + 14,
-                "Update DE",
+                "Update",
                 11.5,
                 contrast_fg(accent),
             );
@@ -2182,19 +2168,13 @@ pub fn render_settings_elements(
         }
 
         SettingsTab::Shortcuts => {
-            canvas.draw_text_px(
-                content_x,
-                cy,
-                "Keyboard & Mouse Shortcuts",
-                15.0,
-                [accent[0], accent[1], accent[2], 255],
-            );
+            section_label(&mut canvas, content_x, cy, "Shortcuts");
             cy += 28;
 
             let bindings: &[(&str, &str)] = &[
                 ("Super + Enter", "Open Terminal"),
-                ("Super + D", "App Launcher"),
-                ("Super + O", "Window Overview"),
+                ("Super + D", "Applications"),
+                ("Super + O", "Show All Windows"),
                 ("Super + I", "System Settings"),
                 ("Super + V", "Clipboard History"),
                 ("Super + L", "Lock Screen"),
@@ -2209,11 +2189,11 @@ pub fn render_settings_elements(
                 ("Super+Shift+M", "Restore Window"),
                 ("Super + [ / ]", "Master Ratio -/+"),
                 ("Super + J / K", "Focus Next / Prev"),
-                ("Super+Shift+J/K", "Swap Tiled Win"),
+                ("Super+Shift+J/K", "Swap Tiled Windows"),
                 ("Super + Arrows", "Snap Half / Corner"),
-                ("Super + 1..9", "Switch Workspace"),
-                ("Super+Shift+1..9", "Move Win to WS"),
-                ("Alt/Super + Tab", "Switch Apps (+Shift)"),
+                ("Super + 1..9", "Switch Desktop"),
+                ("Super+Shift+1..9", "Move to Desktop"),
+                ("Alt/Super + Tab", "Switch Apps"),
             ];
 
             let col_w = 248;
@@ -2255,13 +2235,7 @@ pub fn render_settings_elements(
         }
 
         SettingsTab::AdShield => {
-            canvas.draw_text_bold_px(
-                content_x,
-                cy,
-                "OKay AdShield — System-Wide Ad & Tracker Blocker",
-                15.0,
-                [accent[0], accent[1], accent[2], 255],
-            );
+            section_label(&mut canvas, content_x, cy, "Ad & Tracker Blocking");
             cy += 28;
 
             // Main Toggle: System-Wide Ad & Tracker Blocker
@@ -2292,7 +2266,7 @@ pub fn render_settings_elements(
             let upd_lbl = if state.adshield.updating {
                 "Updating..."
             } else {
-                "Update Blocklist"
+                "Update Lists"
             };
             let upd_bg = if state.adshield.updating {
                 [255, 255, 255, 24]
@@ -2315,7 +2289,7 @@ pub fn render_settings_elements(
             cy += 42;
 
             // Custom Whitelist / Blacklist Domain Input
-            canvas.draw_text_px(content_x, cy, "Custom Exceptions & Rules (Whitelist / Blacklist)", 12.5, [215, 220, 238, 255]);
+            canvas.draw_text_px(content_x, cy, "Allowed & Blocked Domains", 12.5, [215, 220, 238, 255]);
             cy += 20;
             let inp_rect = Rectangle::new((wx + content_x, wy + cy).into(), (280, 32).into());
             let inp_bg = if state.settings.adshield_input_focused {
@@ -2329,9 +2303,9 @@ pub fn render_settings_elements(
             }
             let inp_txt = if state.settings.adshield_domain_input.is_empty() {
                 if state.settings.adshield_input_focused {
-                    "Type domain (e.g. ads.example.com)|".to_string()
+                    "Domain (e.g. ads.example.com)|".to_string()
                 } else {
-                    "Click to add domain...".to_string()
+                    "Add a domain…".to_string()
                 }
             } else if state.settings.adshield_input_focused {
                 format!("{}|", state.settings.adshield_domain_input)
@@ -2349,12 +2323,12 @@ pub fn render_settings_elements(
 
             let wl_btn = Rectangle::new((wx + content_x + 288, wy + cy).into(), (104, 32).into());
             canvas.fill_rounded_rect_aa(content_x + 288, cy, 104, 32, 8, [64, 178, 128, 210]);
-            canvas.draw_text_bold_px(content_x + 300, cy + 8, "+ Whitelist", 11.5, [18, 24, 20, 255]);
+            canvas.draw_text_bold_px(content_x + 300, cy + 8, "Allow", 11.5, [18, 24, 20, 255]);
             state.settings.hit_regions.push((wl_btn, SettingsAction::AddAdShieldWhitelist));
 
             let bl_btn = Rectangle::new((wx + content_x + 400, wy + cy).into(), (106, 32).into());
             canvas.fill_rounded_rect_aa(content_x + 400, cy, 106, 32, 8, [226, 86, 98, 215]);
-            canvas.draw_text_bold_px(content_x + 412, cy + 8, "+ Blacklist", 11.5, [255, 246, 248, 255]);
+            canvas.draw_text_bold_px(content_x + 412, cy + 8, "Block", 11.5, [255, 246, 248, 255]);
             state.settings.hit_regions.push((bl_btn, SettingsAction::AddAdShieldBlacklist));
             cy += 40;
 
@@ -2389,7 +2363,7 @@ pub fn render_settings_elements(
             }
 
             // Recent Blocked Domains list
-            canvas.draw_text_px(content_x, cy, "Recently Blocked Domains", 12.5, [215, 220, 238, 255]);
+            canvas.draw_text_px(content_x, cy, "Recently Blocked", 12.5, [215, 220, 238, 255]);
             cy += 20;
             if state.adshield.recent_blocked.is_empty() {
                 canvas.fill_rounded_rect_aa(content_x, cy, 506, 42, 10, [255, 255, 255, 10]);
@@ -2413,21 +2387,15 @@ pub fn render_settings_elements(
             }
         }
         SettingsTab::Tweaks => {
-            canvas.draw_text_bold_px(
-                content_x,
-                cy,
-                "Tweaks & Experimental Pro-User Controls",
-                16.0,
-                [accent[0], accent[1], accent[2], 255],
-            );
+            section_label(&mut canvas, content_x, cy, "Advanced Options");
             cy += 32;
 
-            canvas.draw_text_px(content_x, cy, "UI Animation Speed Preset", 13.0, [215, 220, 238, 255]);
+            canvas.draw_text_px(content_x, cy, "Animation Speed", 13.0, [215, 220, 238, 255]);
             cy += 22;
             let presets: [(&str, bool, f32); 3] = [
-                ("Instant (Off)", false, 1.0),
-                ("Fast (0.5x dur)", true, 2.0),
-                ("Normal (1.0x)", true, 1.0),
+                ("Off", false, 1.0),
+                ("Fast", true, 2.0),
+                ("Normal", true, 1.0),
             ];
             for (idx, (lbl, en, spd)) in presets.iter().enumerate() {
                 let bx = content_x + idx as i32 * 172;
@@ -2439,7 +2407,7 @@ pub fn render_settings_elements(
             }
             cy += 48;
 
-            canvas.draw_text_px(content_x, cy, "Force Compositor Refresh Rate Target", 13.0, [215, 220, 238, 255]);
+            canvas.draw_text_px(content_x, cy, "Refresh Rate Limit", 13.0, [215, 220, 238, 255]);
             cy += 22;
             let hz_opts: [(&str, u32); 4] = [
                 ("Auto", 0),
@@ -2463,7 +2431,7 @@ pub fn render_settings_elements(
                 cy,
                 506,
                 32,
-                "Rebuild Icon Cache (gtk-update-icon-cache) & Reload DE",
+                "Rebuild Icon Cache",
                 true,
                 accent,
             );
@@ -2484,13 +2452,13 @@ pub fn render_settings_elements(
             draw_setting_button(&mut canvas, content_x + 128, cy, 122, 28, focus_lbl, state.panel.focus_follows_mouse, accent);
             state.settings.hit_regions.push((focus_btn, SettingsAction::ToggleFocusFollowsMouse));
 
-            let dbl_lbl = format!("DblClick: {}", state.panel.titlebar_dblclick_action.label());
+            let dbl_lbl = format!("Title Bar: {}", state.panel.titlebar_dblclick_action.label());
             let dbl_btn = Rectangle::new((wx + content_x + 258, wy + cy).into(), (140, 28).into());
             draw_setting_button(&mut canvas, content_x + 258, cy, 140, 28, &dbl_lbl, false, accent);
             state.settings.hit_regions.push((dbl_btn, SettingsAction::CycleTitlebarDblClick));
 
             let gm_btn = Rectangle::new((wx + content_x + 406, wy + cy).into(), (100, 28).into());
-            draw_setting_button(&mut canvas, content_x + 406, cy, 100, 28, "GameMode", state.panel.game_mode, accent);
+            draw_setting_button(&mut canvas, content_x + 406, cy, 100, 28, "Game Mode", state.panel.game_mode, accent);
             state.settings.hit_regions.push((gm_btn, SettingsAction::ToggleGameMode));
             cy += 36;
 
@@ -2507,7 +2475,7 @@ pub fn render_settings_elements(
             cy += 36;
 
             let pwr_opts: [(&str, &str); 3] = [
-                ("Power: Perf", "performance"),
+                ("Performance", "performance"),
                 ("Balanced", "balanced"),
                 ("Power Saver", "power-saver"),
             ];
@@ -2522,7 +2490,7 @@ pub fn render_settings_elements(
             canvas.draw_text_px(
                 content_x,
                 cy,
-                "Pro-User Shortcuts: Scroll Vol/Bri · MidClick Vol=Mute / Clock=DND · Ctrl+Scroll Dock · Super+V Clipboard",
+                "Tip: scroll over sound or brightness to adjust · middle-click sound to mute, the clock for Do Not Disturb",
                 11.0,
                 [160, 168, 194, 235],
             );
@@ -2703,6 +2671,201 @@ impl SettingsCanvas {
     }
 }
 
+/// Converts a window-local rect tuple `(x, y, w, h)` to a global logical rectangle.
+fn to_global(r: (i32, i32, i32, i32), wx: i32, wy: i32) -> Rectangle<i32, Logical> {
+    Rectangle::new((wx + r.0, wy + r.1).into(), (r.2, r.3).into())
+}
+
+/// Pointer position relative to the settings window origin.
+fn pointer_local(px: i32, py: i32, wx: i32, wy: i32) -> (i32, i32) {
+    (px - wx, py - wy)
+}
+
+fn local_contains(r: (i32, i32, i32, i32), p: (i32, i32)) -> bool {
+    p.0 >= r.0 && p.0 < r.0 + r.2 && p.1 >= r.1 && p.1 < r.1 + r.3
+}
+
+/// Small uppercase-weight caption above a grouped card ("Appearance", "Desktop & Dock", ...).
+fn section_label(canvas: &mut SettingsCanvas, x: i32, y: i32, text: &str) {
+    let col = canvas.pal.fg_secondary();
+    canvas.inner.draw_text_bold_px(x + 4, y, text, 11.5, col);
+}
+
+/// Rounded grouped card with a 1px hairline border (macOS System Settings style).
+fn card_bg(canvas: &mut SettingsCanvas, x: i32, y: i32, w: i32, h: i32) {
+    let (bg, border) = if canvas.pal.light_mode {
+        ([255, 255, 255, 205], [0, 0, 0, 22])
+    } else {
+        ([255, 255, 255, 13], [255, 255, 255, 26])
+    };
+    canvas.inner.fill_rounded_rect_aa(x, y, w, h, 10, bg);
+    canvas.inner.stroke_rounded_rect_aa(x, y, w, h, 10, border);
+}
+
+/// Thin inset separator between two rows of a card.
+fn card_separator(canvas: &mut SettingsCanvas, x: i32, y: i32, w: i32) {
+    let col = if canvas.pal.light_mode { [0, 0, 0, 18] } else { [255, 255, 255, 16] };
+    canvas.inner.fill_rect_blend(x + 12, y, w - 24, 1, col);
+}
+
+/// Left-aligned primary row label, vertically centered in a `ROW_H` row.
+fn row_label(canvas: &mut SettingsCanvas, x: i32, y: i32, text: &str) {
+    let col = canvas.pal.fg_primary();
+    canvas.inner.draw_text_px(x + 14, y + (ROW_H - 13) / 2, text, 13.0, col);
+}
+
+/// Right-aligned on/off switch inside a row.
+fn toggle_right(canvas: &mut SettingsCanvas, key: &str, right: i32, y: i32, on: bool, accent: [u8; 3]) {
+    crate::panel::draw_animated_toggle_pill(&mut canvas.inner, key, right - 38, y + (ROW_H - 20) / 2, 38, 20, on, accent);
+}
+
+/// Right-aligned segmented control (single choice). Returns window-local rects of every segment.
+fn segmented_control(
+    canvas: &mut SettingsCanvas,
+    right: i32,
+    y: i32,
+    seg_w: i32,
+    labels: &[&str],
+    selected: usize,
+    pointer: (i32, i32),
+) -> Vec<(i32, i32, i32, i32)> {
+    let pal = canvas.pal;
+    let h = 24;
+    let n = labels.len() as i32;
+    let total_w = seg_w * n;
+    let x0 = right - total_w;
+    let y0 = y + (ROW_H - h) / 2;
+    let track = if pal.light_mode { [0, 0, 0, 16] } else { [255, 255, 255, 20] };
+    canvas.inner.fill_rounded_rect_aa(x0, y0, total_w, h, 7, track);
+    let mut rects = Vec::with_capacity(labels.len());
+    for (i, label) in labels.iter().enumerate() {
+        let sx = x0 + i as i32 * seg_w;
+        let rect = (sx, y0, seg_w, h);
+        let is_sel = i == selected;
+        if is_sel {
+            if pal.light_mode {
+                canvas.inner.fill_rounded_rect_aa(sx + 2, y0 + 3, seg_w - 4, h - 4, 6, [0, 0, 0, 14]);
+                canvas.inner.fill_rounded_rect_aa(sx + 2, y0 + 2, seg_w - 4, h - 4, 6, [255, 255, 255, 255]);
+            } else {
+                canvas.inner.fill_rounded_rect_aa(sx + 2, y0 + 2, seg_w - 4, h - 4, 6, [255, 255, 255, 54]);
+            }
+        } else {
+            if local_contains(rect, pointer) {
+                canvas.inner.fill_rounded_rect_aa(sx + 2, y0 + 2, seg_w - 4, h - 4, 6, pal.pill_hover());
+            }
+            // Hairline divider between two unselected neighbours
+            let next_sel = i + 1 == selected;
+            if i + 1 < labels.len() && !next_sel {
+                canvas.inner.fill_rect_blend(sx + seg_w, y0 + 6, 1, h - 12, pal.divider());
+            }
+        }
+        let fg = if is_sel { pal.fg_primary() } else { pal.fg_secondary() };
+        let text = canvas.inner.ellipsize(label, 12.0, seg_w - 10);
+        let tw = if is_sel {
+            canvas.inner.measure_text_bold_px(&text, 12.0)
+        } else {
+            canvas.inner.measure_text_px(&text, 12.0)
+        };
+        let tx = sx + (seg_w - tw) / 2;
+        if is_sel {
+            canvas.inner.draw_text_bold_px(tx, y0 + 5, &text, 12.0, fg);
+        } else {
+            canvas.inner.draw_text_px(tx, y0 + 5, &text, 12.0, fg);
+        }
+        rects.push(rect);
+    }
+    rects
+}
+
+/// Right-aligned `- / +` stepper. Returns window-local rects `(minus, plus)`.
+fn stepper(canvas: &mut SettingsCanvas, right: i32, y: i32) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    let pal = canvas.pal;
+    let bw = 26;
+    let bh = 22;
+    let by = y + (ROW_H - bh) / 2;
+    let plus = (right - bw, by, bw, bh);
+    let minus = (right - bw * 2 - 1, by, bw, bh);
+    let bg = if pal.light_mode { [0, 0, 0, 16] } else { [255, 255, 255, 20] };
+    canvas.inner.fill_rounded_rect_aa(minus.0, by, bw * 2 + 1, bh, 6, bg);
+    canvas.inner.fill_rect_blend(plus.0 - 1, by + 5, 1, bh - 10, pal.divider());
+    let fg = pal.fg_primary();
+    let mcx = (minus.0 + bw / 2) as f32;
+    let pcx = (plus.0 + bw / 2) as f32;
+    let cyf = (by + bh / 2) as f32;
+    crate::icons::draw_thick_line(&mut canvas.inner, mcx - 4.0, cyf, mcx + 4.0, cyf, 0.7, fg);
+    crate::icons::draw_thick_line(&mut canvas.inner, pcx - 4.0, cyf, pcx + 4.0, cyf, 0.7, fg);
+    crate::icons::draw_thick_line(&mut canvas.inner, pcx, cyf - 4.0, pcx, cyf + 4.0, 0.7, fg);
+    (minus, plus)
+}
+
+/// Row with a label + value on the left and `[-] [slider] [+]` on the right.
+#[allow(clippy::too_many_arguments)]
+fn slider_row(
+    canvas: &mut SettingsCanvas,
+    settings: &mut SettingsState,
+    (x, y, wx, wy): (i32, i32, i32, i32),
+    label: &str,
+    value: &str,
+    norm: f64,
+    accent: [u8; 3],
+    kind: SliderKind,
+    dec: SettingsAction,
+    inc: SettingsAction,
+) {
+    let pal = canvas.pal;
+    row_label(canvas, x, y, label);
+    let lw = canvas.measure_text_px(label, 13.0);
+    canvas.inner.draw_text_px(x + 14 + lw + 10, y + (ROW_H - 12) / 2, value, 11.5, pal.fg_secondary());
+
+    let right = x + CARD_W - 12;
+    let (minus, plus) = stepper(canvas, right, y);
+    let track_w = 170;
+    let track_x = minus.0 - 12 - track_w;
+    let track_y = y + ROW_H / 2 - 2;
+    let rail = if pal.light_mode { [0, 0, 0, 26] } else { [255, 255, 255, 30] };
+    canvas.inner.fill_rounded_rect_aa(track_x, track_y, track_w, 4, 2, rail);
+    let fill = (norm.clamp(0.0, 1.0) * track_w as f64).round() as i32;
+    if fill > 0 {
+        canvas.inner.fill_rounded_rect_aa(track_x, track_y, fill.max(4), 4, 2, [accent[0], accent[1], accent[2], 255]);
+    }
+    let knob = (track_x + fill.clamp(7, track_w - 7)) as f32;
+    canvas.inner.fill_circle_aa(knob, (track_y + 3) as f32, 8.0, [0, 0, 0, 34]);
+    canvas.inner.fill_circle_aa(knob, (track_y + 2) as f32, 7.5, [252, 252, 255, 255]);
+
+    settings.slider_tracks.push((
+        Rectangle::new((wx + track_x, wy + y + (ROW_H - 22) / 2).into(), (track_w, 22).into()),
+        kind,
+    ));
+    settings.hit_regions.push((to_global(minus, wx, wy), dec));
+    settings.hit_regions.push((to_global(plus, wx, wy), inc));
+}
+
+/// Bordered push button with centered label; registers its hit-rect.
+#[allow(clippy::too_many_arguments)]
+fn push_button(
+    canvas: &mut SettingsCanvas,
+    settings: &mut SettingsState,
+    rect: (i32, i32, i32, i32),
+    (wx, wy): (i32, i32),
+    pointer: (i32, i32),
+    label: &str,
+    action: SettingsAction,
+) {
+    let pal = canvas.pal;
+    let hovered = local_contains(rect, pointer);
+    let (bg, border) = if pal.light_mode {
+        (if hovered { [255, 255, 255, 255] } else { [255, 255, 255, 220] }, [0, 0, 0, 30])
+    } else {
+        (if hovered { [255, 255, 255, 34] } else { [255, 255, 255, 20] }, [255, 255, 255, 30])
+    };
+    canvas.inner.fill_rounded_rect_aa(rect.0, rect.1, rect.2, rect.3, 7, bg);
+    canvas.inner.stroke_rounded_rect_aa(rect.0, rect.1, rect.2, rect.3, 7, border);
+    let text = canvas.inner.ellipsize(label, 12.0, rect.2 - 12);
+    let tw = canvas.measure_text_px(&text, 12.0);
+    canvas.inner.draw_text_px(rect.0 + (rect.2 - tw) / 2, rect.1 + (rect.3 - 13) / 2, &text, 12.0, pal.fg_primary());
+    settings.hit_regions.push((to_global(rect, wx, wy), action));
+}
+
 fn draw_setting_button(
     canvas: &mut SettingsCanvas,
     x: i32,
@@ -2713,13 +2876,9 @@ fn draw_setting_button(
     active: bool,
     accent: [u8; 3],
 ) {
-    // M3 Expressive / Light-aware grouped card with subtle 1px hairline outline
-    canvas.fill_rounded_rect_aa(x, y, w, h, 10, [255, 255, 255, 20]);
-    if w > 2 && h > 2 {
-        canvas.fill_rounded_rect_aa(x + 1, y + 1, w - 2, h - 2, 9, [30, 33, 46, 235]);
-    }
-    // Pill-shaped animated toggle switch (40x20)
-    let pill_w = 40;
+    // Grouped card row: hairline-bordered card, label on the left, switch aligned right
+    card_bg(canvas, x, y, w, h);
+    let pill_w = 38;
     let pill_h = 20;
     let pill_x = x + w - pill_w - 10;
     let pill_y = y + (h - pill_h) / 2;
@@ -2733,7 +2892,9 @@ fn draw_setting_button(
         active,
         accent,
     );
-    canvas.draw_text_px(x + 12, y + (h - 14) / 2, label, 13.0, [238, 240, 252, 255]);
+    let col = canvas.pal.fg_primary();
+    let text = canvas.inner.ellipsize(label, 13.0, w - pill_w - 34);
+    canvas.inner.draw_text_px(x + 12, y + (h - 13) / 2, &text, 13.0, col);
 }
 
 fn read_os_release() -> String {
@@ -2859,4 +3020,24 @@ fn read_input_devices() -> Vec<String> {
         list.push("Standard Wayland / libinput Pointer & Keyboard".to_string());
     }
     list
+}
+
+/// Copies an RGBA image into the canvas, clipped to an anti-aliased rounded rectangle.
+fn blit_rounded_rgba(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, radius: i32, rgba: &[u8]) {
+    let r = radius as f32;
+    for py in 0..h {
+        for px in 0..w {
+            let qx = ((px as f32 + 0.5) - w as f32 * 0.5).abs() - (w as f32 * 0.5 - r);
+            let qy = ((py as f32 + 0.5) - h as f32 * 0.5).abs() - (h as f32 * 0.5 - r);
+            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let i = ((py * w + px) * 4) as usize;
+            let Some(src) = rgba.get(i..i + 4) else { continue };
+            let a = (src[3] as f32 * cov).round() as u8;
+            canvas.blend_pixel(x + px, y + py, [src[0], src[1], src[2], a]);
+        }
+    }
 }

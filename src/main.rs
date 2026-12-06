@@ -356,21 +356,30 @@ fn run_winit() -> Result<(), Box<dyn std::error::Error>> {
                             scale,
                         );
                     }
-                    if state.pending_color_pick.is_some() {
-                        let scale = Scale::from(output.current_scale().fractional_scale());
-                        crate::screencopy::capture_pixel_color(
-                            state,
-                            renderer,
-                            &output,
-                            scale,
-                        );
-                    }
                 }));
                 if frame_ok.is_err() {
                     tracing::error!("Recovered from panic during Winit frame render");
                 }
                 if let Err(err) = backend.submit(None) {
                     tracing::warn!(?err, "Winit submit failed");
+                }
+                // Color picking binds an offscreen texture, which detaches the window's EGL
+                // surface from the context. Run it only after the frame has been swapped;
+                // the next `backend.bind()` makes the window surface current again.
+                if state.pending_color_pick.is_some() {
+                    let scale = Scale::from(output.current_scale().fractional_scale());
+                    let pick_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::screencopy::capture_pixel_color(
+                            state,
+                            backend.renderer(),
+                            &output,
+                            scale,
+                        );
+                    }));
+                    if pick_ok.is_err() {
+                        state.pending_color_pick = None;
+                        tracing::error!("Recovered from panic during Winit color pick");
+                    }
                 }
                 send_frame_callbacks(state, &output);
                 backend.window().request_redraw();

@@ -29,7 +29,7 @@ OKay DE is a 100% native Smithay-based Wayland compositor with zero external com
 sudo pacman -S --needed rust cargo systemd-libs libinput seatd mesa libdrm pixman libxkbcommon wayland
 
 # Optional runtime tools for full DE integration
-sudo pacman -S --needed librsvg grim slurp wf-recorder wl-clipboard networkmanager bluez-utils wireplumber foot thunar
+sudo pacman -S --needed librsvg grim slurp wf-recorder wl-clipboard networkmanager bluez-utils wireplumber foot udisks2
 ```
 
 ## Build & Install
@@ -47,7 +47,35 @@ cargo run -- --winit
 # Install binary and Wayland display-manager session entry (SDDM / GDM / greetd)
 sudo install -Dm755 target/release/okay-de /usr/local/bin/okay-de
 sudo install -Dm644 okay-de.desktop /usr/share/wayland-sessions/okay-de.desktop
+
+# Install okay-files (the native file manager) and make it the default folder handler
+sudo install -Dm755 target/release/okay-files /usr/local/bin/okay-files
+sudo install -Dm644 okay-files.desktop /usr/share/applications/okay-files.desktop
+xdg-mime default okay-files.desktop inode/directory
 ```
+
+## okay-files
+
+`okay-files` is OKay DE's native file manager (separate binary, `cargo run --bin okay-files -- [path]`). It is the default
+`default_file_manager` and is used by the Home desktop icon, folder icons, the Dock, the App Launcher and the
+topbar **Files** menu. Previous implicit defaults (`thunar`, `dolphin`) are migrated to `okay-files` on load.
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Enter` / double-click | Open folder, or open file with `xdg-open` |
+| `Backspace`, `Alt + ←/→/↑` | Back, forward, enclosing folder |
+| `Ctrl + H` | Show / hide hidden files |
+| `Ctrl + F` | Search the current folder |
+| `Ctrl + L`, `/`, `~` | Go to folder |
+| `Ctrl + 1` / `Ctrl + 2` | Icon / list view |
+| `Ctrl + C` / `X` / `V` | Copy / cut / paste (shared between okay-files windows; paths also go to `wl-copy`) |
+| `Ctrl + Shift + N` | New folder |
+| `F2` | Rename |
+| `Delete` / `Shift + Delete` | Move to Trash (FreeDesktop spec) / delete permanently |
+| `Ctrl + N`, middle-click | New window |
+
+Its view preferences live in `~/.config/okay-de/okay-files.toml`; colours follow `light_mode` and `accent_preset`
+from `config.toml`.
 
 ## Configuration & Autostart
 

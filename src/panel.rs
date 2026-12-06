@@ -198,6 +198,8 @@ pub enum LauncherItem {
     Screenshot,
     OkaySettings,
     ReloadConfig,
+    /// Dock "Applications" (Launchpad) entry; opens the same launcher as the `OKay` menu button.
+    Applications,
 }
 
 impl LauncherItem {
@@ -211,6 +213,18 @@ impl LauncherItem {
         Self::ReloadConfig,
     ];
 
+    /// Built-ins that can be removed from / kept in the Dock (persisted as `hidden_pin`).
+    const DOCK_PINNABLE: [Self; 8] = [
+        Self::Terminal,
+        Self::FileManager,
+        Self::Browser,
+        Self::SystemMonitor,
+        Self::Screenshot,
+        Self::OkaySettings,
+        Self::ReloadConfig,
+        Self::Applications,
+    ];
+
     fn badge(self) -> &'static str {
         match self {
             Self::Terminal => ">_",
@@ -220,30 +234,33 @@ impl LauncherItem {
             Self::Screenshot => "SC",
             Self::OkaySettings => "OS",
             Self::ReloadConfig => "RC",
+            Self::Applications => "AP",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::Terminal => "Terminal",
-            Self::FileManager => "File Manager",
+            Self::FileManager => "Files",
             Self::Browser => "Web Browser",
-            Self::SystemMonitor => "System Monitor",
-            Self::Screenshot => "Take Screenshot",
-            Self::OkaySettings => "OKay Settings",
-            Self::ReloadConfig => "Reload Config",
+            Self::SystemMonitor => "Activity Monitor",
+            Self::Screenshot => "Screenshot",
+            Self::OkaySettings => "System Settings",
+            Self::ReloadConfig => "Reload Configuration",
+            Self::Applications => "Applications",
         }
     }
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Terminal => "Super+Ret",
+            Self::Terminal => "Super+Return",
             Self::FileManager => "Files",
             Self::Browser => "Internet",
             Self::SystemMonitor => "Resources",
             Self::Screenshot => "Super+S",
             Self::OkaySettings => "Super+I",
             Self::ReloadConfig => "Config",
+            Self::Applications => "Super+D",
         }
     }
 }
@@ -259,6 +276,7 @@ pub enum TopBarMenu {
 #[derive(Debug, Clone)]
 pub enum PinContextAction {
     PinApp(DesktopAppEntry),
+    PinBuiltin(LauncherItem),
     UnpinBuiltin(LauncherItem),
     UnpinCustom(String),
 }
@@ -301,6 +319,7 @@ enum ClickTarget {
     ToggleCaffeine,
     StartColorPicker,
     ToggleSysMonPopup,
+    ToggleStatusExtras,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,8 +346,8 @@ impl TitlebarDblClick {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Maximize => "Maximize",
-            Self::Shade => "Window Shade",
+            Self::Maximize => "Zoom",
+            Self::Shade => "Shade",
             Self::Minimize => "Minimize",
         }
     }
@@ -372,10 +391,10 @@ impl HotCornerAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::None => "Off",
-            Self::Overview => "Overview",
-            Self::Launcher => "Launcher",
-            Self::LockScreen => "Lock",
-            Self::ColorPicker => "Color Pick",
+            Self::Overview => "All Windows",
+            Self::Launcher => "Applications",
+            Self::LockScreen => "Lock Screen",
+            Self::ColorPicker => "Color Picker",
         }
     }
     pub fn next(self) -> Self {
@@ -418,6 +437,8 @@ pub struct PanelState {
     pub m3_expressive: bool,
     pub appearance_mode: AppearanceMode,
     pub light_mode: bool,
+    /// Desktop wallpaper: a built-in key (`aurora`, `dune`, ...), `custom` or empty (auto).
+    pub wallpaper: String,
     pub wallpaper_accent: Option<[u8; 3]>,
     pub window_gaps: i32,
     pub search_query: String,
@@ -427,6 +448,14 @@ pub struct PanelState {
     pub pin_context_menu: Option<(Point<i32, Logical>, PinContextAction)>,
     pub top_bar_menu: Option<(TopBarMenu, i32)>,
     pub tray_open: bool,
+    /// Menu bar "more" chevron: shows Brightness, Caffeine, Color Picker and Running Apps.
+    pub status_extras_open: bool,
+    /// Workspace indicator area in the menu bar (scroll cycles desktops).
+    pub topbar_workspaces_rect: Option<Rectangle<i32, Logical>>,
+    /// Accumulated scroll over the workspace indicator (one desktop per 15 px / wheel notch).
+    pub ws_scroll_accum: f64,
+    /// Global x of the menu bar Control Center icon centre (Control Center open animation origin).
+    pub topbar_cc_anchor_x: Option<i32>,
     pub dock_auto_revealed: bool,
     pub default_terminal: String,
     pub default_browser: String,
@@ -488,6 +517,7 @@ impl Default for PanelState {
             m3_expressive: false,
             appearance_mode: AppearanceMode::GlassBlur,
             light_mode: false,
+            wallpaper: String::new(),
             wallpaper_accent: None,
             window_gaps: 10,
             search_query: String::new(),
@@ -497,10 +527,14 @@ impl Default for PanelState {
             pin_context_menu: None,
             top_bar_menu: None,
             tray_open: false,
+            status_extras_open: false,
+            topbar_workspaces_rect: None,
+            ws_scroll_accum: 0.0,
+            topbar_cc_anchor_x: None,
             dock_auto_revealed: false,
             default_terminal: "foot".to_string(),
             default_browser: "firefox".to_string(),
-            default_file_manager: "thunar".to_string(),
+            default_file_manager: OKAY_FILES.to_string(),
             volume_percent: 75,
             volume_muted: false,
             brightness_percent: 80,
@@ -551,6 +585,15 @@ impl PanelState {
 
     pub fn dock_h(&self) -> i32 {
         self.dock_icon_sz() + self.dock_pad() * 2
+    }
+
+    /// Sets screen brightness (5..=100 %); only talks to the backend when the value changes.
+    pub fn set_brightness(&mut self, percent: i32) {
+        let pct = percent.clamp(5, 100);
+        if pct != self.brightness_percent {
+            self.brightness_percent = pct;
+            crate::worker::dispatch(crate::worker::WorkerRequest::SetBrightness { percent: pct });
+        }
     }
 
     pub fn adjust_brightness(&mut self, delta: i32) {
@@ -768,6 +811,7 @@ impl PanelState {
                             self.appearance_mode == AppearanceMode::Material3Expressive;
                     }
                     "light_mode" => self.light_mode = val == "true",
+                    "wallpaper" => self.wallpaper = val.to_string(),
                     "window_gaps" => {
                         if let Ok(g) = val.parse::<i32>() {
                             self.window_gaps = g.clamp(0, 32);
@@ -809,7 +853,10 @@ impl PanelState {
                         }
                     }
                     "default_file_manager" => {
-                        if !val.is_empty() {
+                        // okay-files replaces the previously implied defaults (Thunar/Dolphin).
+                        if matches!(val, "thunar" | "dolphin") {
+                            self.default_file_manager = OKAY_FILES.to_string();
+                        } else if !val.is_empty() {
                             self.default_file_manager = val.to_string();
                         }
                     }
@@ -842,7 +889,15 @@ impl PanelState {
                         self.lock_pin = val.to_string();
                     }
                     "hidden_pin" => {
-                        if let Some(item) = LauncherItem::BUILTIN.iter().find(|i| i.label() == val).copied() {
+                        let legacy = match val {
+                            "File Manager" => "Files",
+                            "System Monitor" => "Activity Monitor",
+                            "Take Screenshot" => "Screenshot",
+                            "OKay Settings" => "System Settings",
+                            "Reload Config" => "Reload Configuration",
+                            other => other,
+                        };
+                        if let Some(item) = LauncherItem::DOCK_PINNABLE.iter().find(|i| i.label() == legacy).copied() {
                             if !self.hidden_builtins.contains(&item) {
                                 self.hidden_builtins.push(item);
                             }
@@ -892,6 +947,9 @@ impl PanelState {
         );
         body.push_str(&format!("appearance_mode = \"{}\"\n", self.appearance_mode.as_config_str()));
         body.push_str(&format!("light_mode = {}\n", self.light_mode));
+        if !self.wallpaper.is_empty() {
+            body.push_str(&format!("wallpaper = \"{}\"\n", self.wallpaper));
+        }
         body.push_str(&format!("topbar_height = {}\n", self.topbar_h()));
         body.push_str(&format!("dock_icon_size = {}\n", self.dock_icon_sz()));
         body.push_str(&format!("dock_padding = {}\n", self.dock_pad()));
@@ -1125,6 +1183,48 @@ pub fn spawn_first_available(candidates: &[&str], socket_name: &OsStr, kind: &st
     tracing::warn!(?candidates, kind, "No matching application found in PATH");
 }
 
+/// OKay DE's native file manager binary name.
+pub const OKAY_FILES: &str = "okay-files";
+
+/// Fallback chain after the user's preferred file manager.
+const FILE_MANAGER_FALLBACKS: [&str; 6] = [OKAY_FILES, "thunar", "pcmanfm", "nemo", "dolphin", "nautilus"];
+
+/// Resolves a file manager program: `okay-files` prefers the binary shipped next to the
+/// running compositor (dev/build trees), then falls back to `$PATH`.
+pub fn file_manager_program(name: &str) -> String {
+    if name == OKAY_FILES {
+        if let Some(sibling) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(OKAY_FILES)))
+            .filter(|p| p.is_file())
+        {
+            return sibling.to_string_lossy().into_owned();
+        }
+    }
+    name.to_string()
+}
+
+/// Opens the default file manager (okay-files unless configured otherwise), optionally at `dir`.
+pub fn spawn_file_manager(preferred: &str, socket_name: &OsStr, dir: Option<&std::path::Path>) {
+    let mut tried: Vec<&str> = Vec::new();
+    for name in std::iter::once(preferred).chain(FILE_MANAGER_FALLBACKS) {
+        if name.is_empty() || tried.contains(&name) {
+            continue;
+        }
+        tried.push(name);
+        let program = file_manager_program(name);
+        let mut cmd = Command::new(&program);
+        if let Some(dir) = dir {
+            cmd.arg(dir);
+        }
+        if cmd.env("WAYLAND_DISPLAY", socket_name).spawn().is_ok() {
+            tracing::info!(app = %program, "Spawned file manager");
+            return;
+        }
+    }
+    tracing::warn!(?tried, "No file manager found in PATH");
+}
+
 fn spawn_system_monitor(socket_name: &OsStr) {
     let gui_monitors = ["gnome-system-monitor", "plasma-systemmonitor", "ksysguard", "missioncenter"];
     for bin in gui_monitors {
@@ -1148,9 +1248,13 @@ fn spawn_system_monitor(socket_name: &OsStr) {
 }
 
 pub fn execute_launcher_item(state: &mut OkayState, item: LauncherItem) {
+    let launcher_was_open = state.panel.launcher_open;
     state.panel.launcher_open = false;
     state.panel.search_query.clear();
     match item {
+        LauncherItem::Applications => {
+            state.panel.launcher_open = !launcher_was_open;
+        }
         LauncherItem::Terminal => {
             let preferred = state.panel.default_terminal.clone();
             let list = [
@@ -1166,16 +1270,7 @@ pub fn execute_launcher_item(state: &mut OkayState, item: LauncherItem) {
             spawn_first_available(&list, &state.socket_name, "terminal");
         }
         LauncherItem::FileManager => {
-            let preferred = state.panel.default_file_manager.clone();
-            let list = [
-                preferred.as_str(),
-                "thunar",
-                "pcmanfm",
-                "nemo",
-                "dolphin",
-                "nautilus",
-            ];
-            spawn_first_available(&list, &state.socket_name, "file-manager");
+            spawn_file_manager(&state.panel.default_file_manager, &state.socket_name, None);
         }
         LauncherItem::Browser => {
             let preferred = state.panel.default_browser.clone();
@@ -1293,6 +1388,9 @@ pub fn handle_panel_click(state: &mut OkayState, global_pos: Point<f64, Logical>
                 state.overlays.calendar_open = false;
                 state.overlays.notif_drawer_open = false;
             }
+            ClickTarget::ToggleStatusExtras => {
+                state.panel.status_extras_open = !state.panel.status_extras_open;
+            }
             ClickTarget::ToggleTrayDrawer => {
                 state.panel.launcher_open = false;
                 state.panel.tray_open = !state.panel.tray_open;
@@ -1342,7 +1440,7 @@ pub fn handle_panel_click(state: &mut OkayState, global_pos: Point<f64, Logical>
                 state.panel.top_bar_menu = None;
                 state.panel.tray_open = false;
                 state.overlays.color_picker_active = true;
-                state.overlays.show_osd("Color Picker", "Click any pixel to copy #RRGGBB", None);
+                state.overlays.show_osd("Color Picker", "Click a pixel", None);
             }
             ClickTarget::ToggleSysMonPopup => {
                 state.overlays.sysmon_popup_open = !state.overlays.sysmon_popup_open;
@@ -1389,8 +1487,11 @@ pub fn handle_panel_click(state: &mut OkayState, global_pos: Point<f64, Logical>
             }
             ClickTarget::WinClose => state.close_focused_window(),
             ClickTarget::PinnedApp(item) => {
-                let bounce_key = format!("pin_{}", item.badge());
-                state.animations.trigger_dock_bounce(&bounce_key);
+                // Launch feedback bounce (the Applications grid opens instantly, like Launchpad)
+                if item != LauncherItem::Applications {
+                    let bounce_key = format!("pin_{}", item.badge());
+                    state.animations.trigger_dock_bounce(&bounce_key);
+                }
                 execute_launcher_item(state, item);
             }
             ClickTarget::Workspace(ws) => {
@@ -1454,13 +1555,35 @@ pub fn handle_panel_click(state: &mut OkayState, global_pos: Point<f64, Logical>
                                 state.animations.minimize_effect,
                                 &state.settings.xkb_layout,
                             );
-                            state.overlays.push_notification("Dock", format!("Pinned '{}' to Dock", app_name));
+                            state.overlays.push_notification("Dock", format!("Added {} to the Dock", app_name));
+                        }
+                    }
+                    PinContextAction::PinBuiltin(item) => {
+                        if state.panel.hidden_builtins.contains(&item) {
+                            state.panel.hidden_builtins.retain(|h| *h != item);
+                            state.panel.save_full_config(
+                                state.pointer_sensitivity,
+                                state.natural_scroll,
+                                state.animations.enabled,
+                                state.animations.speed,
+                                state.animations.minimize_effect,
+                                &state.settings.xkb_layout,
+                            );
+                            state.overlays.push_notification("Dock", format!("Added {} to the Dock", item.label()));
                         }
                     }
                     PinContextAction::UnpinBuiltin(item) => {
                         if !state.panel.hidden_builtins.contains(&item) {
                             state.panel.hidden_builtins.push(item);
-                            state.overlays.push_notification("Dock", format!("Unpinned '{}' from Dock", item.label()));
+                            state.panel.save_full_config(
+                                state.pointer_sensitivity,
+                                state.natural_scroll,
+                                state.animations.enabled,
+                                state.animations.speed,
+                                state.animations.minimize_effect,
+                                &state.settings.xkb_layout,
+                            );
+                            state.overlays.push_notification("Dock", format!("Removed {} from the Dock", item.label()));
                         }
                     }
                     PinContextAction::UnpinCustom(exec) => {
@@ -1473,7 +1596,7 @@ pub fn handle_panel_click(state: &mut OkayState, global_pos: Point<f64, Logical>
                             state.animations.minimize_effect,
                             &state.settings.xkb_layout,
                         );
-                        state.overlays.push_notification("Dock", "Unpinned app from Dock");
+                        state.overlays.push_notification("Dock", "Removed app from the Dock");
                     }
                 }
             }
@@ -1527,6 +1650,82 @@ pub fn handle_panel_click(state: &mut OkayState, global_pos: Point<f64, Logical>
     false
 }
 
+/// A pinned Dock entry: a built-in item or a user-pinned desktop application.
+enum DockPin {
+    Builtin(LauncherItem, crate::icons::VectorIconKind),
+    Custom(DesktopAppEntry),
+}
+
+/// Lower-cased Wayland `app_id` of a window (empty if the client never set one).
+fn window_app_id(window: &Window) -> String {
+    window
+        .toplevel()
+        .and_then(|t| {
+            with_states(t.wl_surface(), |states| {
+                states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()
+                    .and_then(|d| d.lock().ok().and_then(|g| g.app_id.clone()))
+            })
+        })
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+/// Normalizes a command line or `app_id` to a comparable program key
+/// (`/usr/bin/firefox %u` -> `firefox`, `org.mozilla.firefox` -> `firefox`).
+fn program_key(raw: &str) -> String {
+    let first = raw.split_whitespace().next().unwrap_or("");
+    let base = first.rsplit('/').next().unwrap_or(first);
+    let base = base.trim_end_matches(".desktop");
+    let last = base.rsplit('.').next().unwrap_or(base);
+    last.to_lowercase()
+}
+
+fn program_keys_match(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && (a == b || (a.len() >= 4 && b.len() >= 4 && (a.contains(b) || b.contains(a))))
+}
+
+/// Returns `true` if a window with `app_id` belongs to the pinned Dock entry `pin`.
+fn dock_pin_matches(pin: &DockPin, app_id: &str, panel: &PanelState) -> bool {
+    let app = program_key(app_id);
+    if app.is_empty() {
+        return false;
+    }
+    let candidates: Vec<String> = match pin {
+        DockPin::Builtin(LauncherItem::Terminal, _) => [
+            panel.default_terminal.as_str(),
+            "foot",
+            "kitty",
+            "alacritty",
+            "wezterm",
+            "konsole",
+            "gnome-terminal",
+            "xterm",
+        ]
+        .iter()
+        .map(|c| program_key(c))
+        .collect(),
+        DockPin::Builtin(LauncherItem::FileManager, _) => std::iter::once(&panel.default_file_manager.as_str())
+            .chain(FILE_MANAGER_FALLBACKS.iter())
+        .map(|c| program_key(c))
+        .collect(),
+        DockPin::Builtin(LauncherItem::Browser, _) => [
+            panel.default_browser.as_str(),
+            "firefox",
+            "chromium",
+            "brave",
+            "floorp",
+        ]
+        .iter()
+        .map(|c| program_key(c))
+        .collect(),
+        DockPin::Builtin(_, _) => Vec::new(),
+        DockPin::Custom(entry) => vec![program_key(&entry.exec)],
+    };
+    candidates.iter().any(|c| program_keys_match(c, &app))
+}
+
 /// Rebuilds interactive hit-regions and renders the native taskbar/dock (+ launcher popup if open)
 /// for the given `output`.
 pub fn render_panel_elements(
@@ -1556,6 +1755,7 @@ pub fn render_panel_elements(
         state.panel.topbar_brightness_rect = None;
         state.panel.topbar_clock_rect = None;
         state.panel.topbar_sysmon_rect = None;
+        state.panel.topbar_workspaces_rect = None;
         state.panel.dock_area_rect = None;
     }
 
@@ -1656,21 +1856,13 @@ pub fn render_panel_elements(
             (output_geo.loc.x + mx, output_geo.loc.y + 3).into(),
             (logo_w, logo_h).into(),
         );
-        let logo_bg = if state.panel.launcher_open {
-            [accent[0], accent[1], accent[2], 215]
+        if state.panel.launcher_open {
+            mb.fill_rounded_rect_aa(mx, 3, logo_w, logo_h, logo_r, [accent[0], accent[1], accent[2], 72]);
         } else if rect_contains(logo_global, pointer_x, pointer_y) {
-            pill_hov
-        } else {
-            pill_bg
-        };
-        mb.fill_rounded_rect_aa(mx, 3, logo_w, logo_h, logo_r, logo_bg);
-        let logo_fg = if state.panel.launcher_open {
-            contrast_fg(accent)
-        } else {
-            fg_prim
-        };
-        let lw = mb.measure_text_px("OKay", 12.5);
-        mb.draw_text_bold_px(mx + (logo_w - lw) / 2, 7, "OKay", 12.5, logo_fg);
+            mb.fill_rounded_rect_aa(mx, 3, logo_w, logo_h, logo_r, pill_hov);
+        }
+        let logo_rad = (mb_h as f32 * 0.31).clamp(7.0, 11.0);
+        crate::icons::draw_okay_logo(&mut mb, (mx + logo_w / 2) as f32, mb_h as f32 * 0.5, logo_rad, accent);
         state
             .panel
             .hit_regions
@@ -1678,9 +1870,117 @@ pub fn render_panel_elements(
         mx += logo_w + 10;
 
         // Focused App Name
-        let app_w = (mb.measure_text_px(&focused_app_name, 13.5) + 12).clamp(64, 180);
-        mb.draw_text_px(mx, 6, &focused_app_name, 13.5, fg_prim);
+        let app_w = (mb.measure_text_bold_px(&focused_app_name, 13.0) + 12).clamp(64, 180);
+        mb.draw_text_bold_px(mx, text_y, &focused_app_name, 13.0, fg_prim);
         mx += app_w + 8;
+
+        // ---- Right-side status area: layout first, so the left side knows its budget ----
+        // Right -> left: Clock | Control Center, Notifications, Sound | System Monitor, AdShield |
+        // "more" chevron (+ Brightness, Caffeine, Color Picker, Running Apps when expanded).
+        // Icon-only items share one width and one gap so spacing is even; groups get a wider gap.
+        // Active extras (Caffeine on, Color Picker running) stay visible while collapsed.
+        #[derive(Clone, Copy, PartialEq)]
+        enum StatusItem {
+            ControlCenter,
+            Notifications,
+            Sound,
+            SysMon,
+            AdShield,
+            Extras,
+            Brightness,
+            Caffeine,
+            ColorPicker,
+            RunningApps,
+        }
+        const ICON_W: i32 = 34;
+        const ITEM_GAP: i32 = 2;
+        const GROUP_GAP: i32 = 12;
+        let item_h = mb_h - 6;
+        let item_r = 6;
+        let cy_f = mb_h as f32 * 0.5;
+        let glyph_sc = (mb_h as f32 / 28.0).clamp(0.85, 1.45);
+        let val_sz = (font_sz * 0.9).max(10.5);
+        // Top y that vertically centres digits/caps of a `px`-sized line on the bar.
+        let center_text_y = |px: f32| (cy_f - px * 0.49).round() as i32;
+        let active_bg = [accent[0], accent[1], accent[2], 64];
+        let status_bg = |rect: Rectangle<i32, Logical>, active: bool| -> Option<[u8; 4]> {
+            if active {
+                Some(active_bg)
+            } else if rect_contains(rect, pointer_x, pointer_y) {
+                Some(pill_hov)
+            } else {
+                None
+            }
+        };
+        let item_rect = |x: i32, w: i32| -> Rectangle<i32, Logical> {
+            Rectangle::new(
+                (output_geo.loc.x + x, output_geo.loc.y + 3).into(),
+                (w, item_h).into(),
+            )
+        };
+
+        let clock_str = if state.overlays.dnd_enabled {
+            format!("{} · DND", current_macos_clock())
+        } else {
+            current_macos_clock()
+        };
+        let clock_w = (mb.measure_text_px(&clock_str, font_sz) + 20).max(120);
+        // Right margin so the clock never hugs the screen edge
+        let clock_right_margin = 14;
+
+        let bat_txt = state.panel.battery_percent.map(|b| format!("{}%", b));
+        let bat_extra_w = bat_txt
+            .as_ref()
+            .map(|t| 26 + mb.measure_text_px(t, val_sz))
+            .unwrap_or(0);
+        let vol_w = (34 + bat_extra_w).max(24 + mb.measure_text_px("100%", font_sz) + bat_extra_w + 10);
+
+        let cpu_txt = format!("{}%", state.panel.cpu_usage_pct);
+        let ram_txt = format!("{}%", state.panel.ram_usage_pct);
+        let cpu_tw = mb.measure_text_px(&cpu_txt, val_sz);
+        let ram_tw = mb.measure_text_px(&ram_txt, val_sz);
+        let sys_content_w = 16 + 4 + cpu_tw + 10 + 16 + 4 + ram_tw;
+        let sys_w = (sys_content_w + 16).max(76).max(mb.measure_text_px("C:100% R:100%", font_sz) + 14);
+
+        let shield_txt = if state.adshield.enabled {
+            format!("{}", state.adshield.blocked_count)
+        } else {
+            "Off".to_string()
+        };
+        let shield_txt_w = mb.measure_text_px(&shield_txt, val_sz);
+        let shield_w = (24 + shield_txt_w + 10).max(ICON_W);
+
+        let bri_txt = format!("{}%", state.panel.brightness_percent);
+        let bri_w = (20 + mb.measure_text_px(&bri_txt, val_sz) + 14).max(48);
+
+        let extras_open = state.panel.status_extras_open;
+        let mut extras_group = vec![(StatusItem::Extras, ICON_W)];
+        if extras_open {
+            extras_group.push((StatusItem::Brightness, bri_w));
+        }
+        if extras_open || state.panel.caffeine_enabled {
+            extras_group.push((StatusItem::Caffeine, ICON_W));
+        }
+        if extras_open || state.overlays.color_picker_active {
+            extras_group.push((StatusItem::ColorPicker, ICON_W));
+        }
+        if extras_open || state.panel.tray_open {
+            extras_group.push((StatusItem::RunningApps, ICON_W));
+        }
+        let groups: [Vec<(StatusItem, i32)>; 3] = [
+            vec![
+                (StatusItem::ControlCenter, ICON_W),
+                (StatusItem::Notifications, ICON_W),
+                (StatusItem::Sound, vol_w),
+            ],
+            vec![(StatusItem::SysMon, sys_w), (StatusItem::AdShield, shield_w)],
+            extras_group,
+        ];
+        let status_w: i32 = groups
+            .iter()
+            .map(|g| GROUP_GAP + g.iter().map(|(_, w)| *w).sum::<i32>() + ITEM_GAP * (g.len() as i32 - 1))
+            .sum();
+        let right_budget = clock_w + clock_right_margin + status_w + 12;
 
         // Clean macOS Menu Items: File, View, Window, Help (real interactive dropdown menus)
         let menu_items: [(&str, TopBarMenu); 4] = [
@@ -1691,7 +1991,7 @@ pub fn render_panel_elements(
         ];
         for (label, menu_kind) in menu_items {
             let iw = mb.measure_text_px(label, 12.5) + 14;
-            if mx + iw > mb_w - 380 {
+            if mx + iw > mb_w - right_budget - 40 {
                 break;
             }
             let item_rect = Rectangle::new(
@@ -1704,7 +2004,7 @@ pub fn render_panel_elements(
             } else if rect_contains(item_rect, pointer_x, pointer_y) {
                 mb.fill_rounded_rect_aa(mx, 3, iw, mb_h - 6, 6, pill_hov);
             }
-            mb.draw_text_px(mx + 7, 7, label, 12.5, fg_prim);
+            mb.draw_text_px(mx + 7, text_y, label, 12.5, fg_prim);
             state
                 .panel
                 .hit_regions
@@ -1712,368 +2012,246 @@ pub fn render_panel_elements(
             mx += iw + 2;
         }
 
-        // Material 3 Expressive Workspace pills & dots in menu bar (1..9) if enabled
-        if state.panel.show_workspaces && mx + 200 < mb_w - 300 {
-            mx += 10;
-            let pill_h = mb_h - 8;
-            let pill_r = pill_h / 2;
-            let cy_ws = (mb_h as f32) * 0.5;
-            for ws in 1..=9 {
-                let is_active = state.workspaces.active == ws;
-                let is_occ = occupied_workspaces[ws - 1];
-                let ww = if is_active { 28 } else { 18 };
-                let ws_rect = Rectangle::new(
-                    (output_geo.loc.x + mx, output_geo.loc.y + 4).into(),
-                    (ww, pill_h).into(),
-                );
-                let hovered = rect_contains(ws_rect, pointer_x, pointer_y);
-                if is_active {
-                    mb.fill_rounded_rect_aa(
-                        mx,
-                        4,
-                        ww,
-                        pill_h,
-                        pill_r,
-                        [accent[0], accent[1], accent[2], 220],
-                    );
-                    let lbl = ws.to_string();
-                    let tw = mb.measure_text_px(&lbl, 11.5);
-                    mb.draw_text_bold_px(mx + (ww - tw) / 2, 7, &lbl, 11.5, contrast_fg(accent));
-                } else {
-                    if hovered {
-                        mb.fill_rounded_rect_aa(mx, 4, ww, pill_h, pill_r, pill_hov);
+        // Workspace indicator: the active desktop is an accent pill with its number, the others are dots
+        // (larger when occupied). Click switches, scrolling over it cycles. When space is tight it
+        // collapses to the active pill alone so the current desktop is always visible.
+        if state.panel.show_workspaces {
+            let count = state.workspaces.count.clamp(1, 9);
+            let (act_w, dot_w, ws_gap) = (26, 14, 2);
+            let full_w = act_w + (count as i32 - 1) * (dot_w + ws_gap);
+            let avail = mb_w - right_budget - (mx + 10);
+            let compact = full_w > avail;
+            if avail >= act_w {
+                mx += 10;
+                let pill_h = mb_h - 10;
+                let ws_x0 = mx;
+                for ws in 1..=count {
+                    let is_active = state.workspaces.active == ws;
+                    if compact && !is_active {
+                        continue;
                     }
-                    let dot_r = if hovered {
-                        4.5
-                    } else if is_occ {
-                        3.8
+                    let is_occ = occupied_workspaces[ws - 1];
+                    let ww = if is_active { act_w } else { dot_w };
+                    let ws_rect = Rectangle::new(
+                        (output_geo.loc.x + mx, output_geo.loc.y + 3).into(),
+                        (ww, mb_h - 6).into(),
+                    );
+                    let hovered = rect_contains(ws_rect, pointer_x, pointer_y);
+                    if is_active {
+                        mb.fill_rounded_rect_aa(mx, 5, ww, pill_h, pill_h / 2, [accent[0], accent[1], accent[2], 220]);
+                        let lbl = ws.to_string();
+                        let tw = mb.measure_text_bold_px(&lbl, 11.5);
+                        mb.draw_text_bold_px(mx + (ww - tw) / 2, center_text_y(11.5), &lbl, 11.5, contrast_fg(accent));
                     } else {
-                        2.4
-                    };
-                    let dot_col = if hovered {
-                        fg_prim
-                    } else if is_occ {
-                        fg_sec
-                    } else if pal.light_mode {
-                        [110, 120, 148, 155]
-                    } else {
-                        [134, 140, 166, 155]
-                    };
-                    mb.fill_circle_aa(mx as f32 + ww as f32 * 0.5, cy_ws, dot_r, dot_col);
+                        if hovered {
+                            mb.fill_rounded_rect_aa(mx, 5, ww, pill_h, pill_h / 2, pill_hov);
+                        }
+                        let dot_r = if hovered {
+                            4.0
+                        } else if is_occ {
+                            3.4
+                        } else {
+                            2.3
+                        };
+                        let dot_col = if hovered || is_occ {
+                            fg_prim
+                        } else if pal.light_mode {
+                            [110, 120, 148, 155]
+                        } else {
+                            [134, 140, 166, 155]
+                        };
+                        mb.fill_circle_aa(mx as f32 + ww as f32 * 0.5, cy_f, dot_r, dot_col);
+                    }
+                    state.panel.hit_regions.push((ws_rect, ClickTarget::Workspace(ws)));
+                    mx += ww + ws_gap;
                 }
-                state.panel.hit_regions.push((ws_rect, ClickTarget::Workspace(ws)));
-                mx += ww + 3;
+                if is_primary {
+                    state.panel.topbar_workspaces_rect = Some(Rectangle::new(
+                        (output_geo.loc.x + ws_x0, output_geo.loc.y).into(),
+                        (mx - ws_x0, mb_h).into(),
+                    ));
+                }
             }
         }
 
-        // Right-side macOS Status Pills & Live Clock (`Day DD Mon HH:MM`)
-        let clock_str = if state.overlays.dnd_enabled {
-            format!("{} · DND", current_macos_clock())
-        } else {
-            current_macos_clock()
-        };
-        let clock_w = (mb.measure_text_px(&clock_str, font_sz) + 20).max(120);
-        let clock_x = (mb_w - clock_w - 10).max(mx + 8);
-        let clock_global = Rectangle::new(
-            (output_geo.loc.x + clock_x, output_geo.loc.y + 3).into(),
-            (clock_w, mb_h - 6).into(),
-        );
+        // Clock
+        let clock_x = (mb_w - clock_w - clock_right_margin).max(mx + 8);
+        let clock_global = item_rect(clock_x, clock_w);
         if is_primary {
             state.panel.topbar_clock_rect = Some(clock_global);
         }
-        let clock_bg = if state.overlays.calendar_open {
-            [accent[0], accent[1], accent[2], 74]
-        } else if state.overlays.dnd_enabled {
-            [16, 185, 129, 78]
-        } else if rect_contains(clock_global, pointer_x, pointer_y) {
-            pill_hov
-        } else {
-            pill_bg
-        };
-        mb.fill_rounded_rect_aa(clock_x, 3, clock_w, mb_h - 6, 6, clock_bg);
+        if let Some(bg) = status_bg(clock_global, state.overlays.calendar_open) {
+            mb.fill_rounded_rect_aa(clock_x, 3, clock_w, item_h, item_r, bg);
+        }
         let clock_fg = if state.overlays.dnd_enabled {
             if pal.light_mode { [6, 120, 82, 255] } else { [110, 231, 183, 255] }
         } else {
             fg_prim
         };
-        mb.draw_text_px(clock_x + 10, text_y, &clock_str, font_sz, clock_fg);
+        let clock_tw = mb.measure_text_px(&clock_str, font_sz);
+        mb.draw_text_px(clock_x + clock_w - 10 - clock_tw, center_text_y(font_sz), &clock_str, font_sz, clock_fg);
         state
             .panel
             .hit_regions
             .push((clock_global, ClickTarget::ToggleCalendar));
 
-        // Notification Bell (vector glyph + unread accent badge)
-        let notif_w = 28;
-        let notif_x = clock_x - notif_w - 6;
-        let notif_global = Rectangle::new(
-            (output_geo.loc.x + notif_x, output_geo.loc.y + 3).into(),
-            (notif_w, mb_h - 6).into(),
-        );
-        let notif_bg = if state.overlays.notif_drawer_open {
-            [accent[0], accent[1], accent[2], 74]
-        } else if rect_contains(notif_global, pointer_x, pointer_y) {
-            pill_hov
-        } else {
-            pill_bg
-        };
-        mb.fill_rounded_rect_aa(notif_x, 3, notif_w, mb_h - 6, 6, notif_bg);
-        let glyph_sc = (mb_h as f32 / 28.0).clamp(0.85, 1.45);
-        crate::icons::draw_bell_glyph(
-            &mut mb,
-            (notif_x + notif_w / 2) as f32,
-            (mb_h / 2) as f32,
-            glyph_sc,
-            fg_prim,
-        );
-        if !state.overlays.notifications.is_empty() || !state.overlays.history.is_empty() {
-            mb.fill_circle_aa(
-                (notif_x + notif_w - 6) as f32,
-                8.0,
-                2.5,
-                [accent[0], accent[1], accent[2], 255],
-            );
-        }
-        state
-            .panel
-            .hit_regions
-            .push((notif_global, ClickTarget::ToggleNotifDrawer));
-
-        // Control Center Icon (vector toggle switches with knobs)
-        let cc_w = 30;
-        let cc_x = notif_x - cc_w - 6;
-        let cc_global = Rectangle::new(
-            (output_geo.loc.x + cc_x, output_geo.loc.y + 3).into(),
-            (cc_w, mb_h - 6).into(),
-        );
-        let cc_bg = if state.overlays.control_center_open {
-            [accent[0], accent[1], accent[2], 74]
-        } else if rect_contains(cc_global, pointer_x, pointer_y) {
-            pill_hov
-        } else {
-            pill_bg
-        };
-        mb.fill_rounded_rect_aa(cc_x, 3, cc_w, mb_h - 6, 6, cc_bg);
-        let cc_cy = mb_h / 2;
-        mb.fill_rounded_rect_aa(cc_x + 7, cc_cy - 5, 16, 4, 2, fg_prim);
-        mb.fill_circle_aa((cc_x + 19) as f32, (cc_cy - 3) as f32, 2.5, fg_prim);
-        mb.fill_rounded_rect_aa(cc_x + 7, cc_cy + 2, 16, 4, 2, fg_sec);
-        mb.fill_circle_aa((cc_x + 11) as f32, (cc_cy + 4) as f32, 2.5, fg_prim);
-        state
-            .panel
-            .hit_regions
-            .push((cc_global, ClickTarget::ToggleControlCenter));
-
-        // Volume / Battery status pill with vector speaker + battery icons (Scroll = +/-5%, MidClick = Mute)
-        let vol_txt = if state.panel.volume_muted {
-            "Mute".to_string()
-        } else {
-            format!("{}%", state.panel.volume_percent)
-        };
-        let vol_txt_w = mb.measure_text_px(&vol_txt, font_sz);
-        let bat_txt = state.panel.battery_percent.map(|b| format!("{}%", b));
-        let bat_extra_w = bat_txt
-            .as_ref()
-            .map(|t| 24 + mb.measure_text_px(t, font_sz))
-            .unwrap_or(0);
-        let vol_w = 24 + vol_txt_w + bat_extra_w + 10;
-        let vol_x = cc_x - vol_w - 6;
-        let vol_global = Rectangle::new(
-            (output_geo.loc.x + vol_x, output_geo.loc.y + 3).into(),
-            (vol_w, mb_h - 6).into(),
-        );
-        if is_primary {
-            state.panel.topbar_volume_rect = Some(vol_global);
-        }
-        let vol_bg = if rect_contains(vol_global, pointer_x, pointer_y) {
-            pill_hov
-        } else {
-            pill_bg
-        };
-        mb.fill_rounded_rect_aa(vol_x, 3, vol_w, mb_h - 6, 6, vol_bg);
-        crate::icons::draw_speaker_glyph(
-            &mut mb,
-            (vol_x + 7) as f32,
-            (mb_h / 2) as f32,
-            state.panel.volume_muted,
-            glyph_sc * 0.92,
-            fg_prim,
-        );
-        mb.draw_text_px(vol_x + 25, text_y, &vol_txt, font_sz, fg_prim);
-        if let (Some(bat_pct), Some(b_str)) = (state.panel.battery_percent, bat_txt) {
-            let bx = vol_x + 25 + vol_txt_w + 8;
-            crate::icons::draw_battery_glyph(&mut mb, bx, mb_h / 2, bat_pct, fg_prim);
-            mb.draw_text_px(bx + 20, text_y, &b_str, font_sz, fg_prim);
-        }
-        state
-            .panel
-            .hit_regions
-            .push((vol_global, ClickTarget::ToggleMute));
-
-        // Brightness pill (Scroll over icon adjusts screen brightness +/-5%)
-        let bri_txt = format!("B:{}%", state.panel.brightness_percent);
-        let bri_w = (mb.measure_text_px(&bri_txt, font_sz) + 14).max(48);
-        let bri_x = vol_x - bri_w - 6;
-        let bri_global = Rectangle::new(
-            (output_geo.loc.x + bri_x, output_geo.loc.y + 3).into(),
-            (bri_w, mb_h - 6).into(),
-        );
-        if is_primary {
-            state.panel.topbar_brightness_rect = Some(bri_global);
-        }
-        let bri_bg = if rect_contains(bri_global, pointer_x, pointer_y) {
-            pill_hov
-        } else {
-            pill_bg
-        };
-        mb.fill_rounded_rect_aa(bri_x, 3, bri_w, mb_h - 6, 6, bri_bg);
-        mb.draw_text_px(bri_x + 7, text_y, &bri_txt, font_sz, fg_prim);
-
-        // Caffeine / Presentation Mode toggle pill
-        let caf_w = 34;
-        let caf_x = bri_x - caf_w - 6;
-        let caf_global = Rectangle::new(
-            (output_geo.loc.x + caf_x, output_geo.loc.y + 3).into(),
-            (caf_w, mb_h - 6).into(),
-        );
-        let caf_bg = if state.panel.caffeine_enabled {
-            [16, 185, 129, 110]
-        } else if rect_contains(caf_global, pointer_x, pointer_y) {
-            pill_hov
-        } else {
-            pill_bg
-        };
-        mb.fill_rounded_rect_aa(caf_x, 3, caf_w, mb_h - 6, 6, caf_bg);
-        let caf_fg = if state.panel.caffeine_enabled {
-            if pal.light_mode { [6, 120, 82, 255] } else { [167, 243, 208, 255] }
-        } else {
-            fg_sec
-        };
-        mb.draw_text_px(caf_x + 7, text_y, "Caf", font_sz, caf_fg);
-        state
-            .panel
-            .hit_regions
-            .push((caf_global, ClickTarget::ToggleCaffeine));
-
-        // Color Picker (Pipette HEX) button
-        let pick_w = 34;
-        let pick_x = caf_x - pick_w - 6;
-        let pick_global = Rectangle::new(
-            (output_geo.loc.x + pick_x, output_geo.loc.y + 3).into(),
-            (pick_w, mb_h - 6).into(),
-        );
-        let pick_bg = if state.overlays.color_picker_active {
-            [16, 185, 129, 130]
-        } else if rect_contains(pick_global, pointer_x, pointer_y) {
-            pill_hov
-        } else {
-            pill_bg
-        };
-        mb.fill_rounded_rect_aa(pick_x, 3, pick_w, mb_h - 6, 6, pick_bg);
-        mb.draw_text_px(pick_x + 6, text_y, "Hex", font_sz, fg_prim);
-        state
-            .panel
-            .hit_regions
-            .push((pick_global, ClickTarget::StartColorPicker));
-
-        // Interactive CPU / RAM pill (Click opens Top 5 Processes + Kill)
-        let sys_txt = format!("C:{}% R:{}%", state.panel.cpu_usage_pct, state.panel.ram_usage_pct);
-        let sys_w = (mb.measure_text_px(&sys_txt, font_sz) + 14).max(76);
-        let sys_x = pick_x - sys_w - 6;
-        let sys_global = Rectangle::new(
-            (output_geo.loc.x + sys_x, output_geo.loc.y + 3).into(),
-            (sys_w, mb_h - 6).into(),
-        );
-        if is_primary {
-            state.panel.topbar_sysmon_rect = Some(sys_global);
-        }
-        let sys_bg = if state.overlays.sysmon_popup_open {
-            [accent[0], accent[1], accent[2], 78]
-        } else if rect_contains(sys_global, pointer_x, pointer_y) {
-            pill_hov
-        } else {
-            pill_bg
-        };
-        mb.fill_rounded_rect_aa(sys_x, 3, sys_w, mb_h - 6, 6, sys_bg);
-        mb.draw_text_px(sys_x + 7, text_y, &sys_txt, font_sz, fg_prim);
-        state
-            .panel
-            .hit_regions
-            .push((sys_global, ClickTarget::ToggleSysMonPopup));
-
-        // Background Apps / Tray Chevron Arrow (`^` / `v`)
-        let tray_w = 28;
-        let tray_x = sys_x - tray_w - 6;
-        let tray_global = Rectangle::new(
-            (output_geo.loc.x + tray_x, output_geo.loc.y + 3).into(),
-            (tray_w, mb_h - 6).into(),
-        );
-        let tray_bg = if state.panel.tray_open {
-            [accent[0], accent[1], accent[2], 78]
-        } else if rect_contains(tray_global, pointer_x, pointer_y) {
-            pill_hov
-        } else {
-            pill_bg
-        };
-        mb.fill_rounded_rect_aa(tray_x, 4, tray_w, mb_h - 8, 6, tray_bg);
-        let acx = (tray_x + tray_w / 2) as f32;
-        let acy = (mb_h / 2) as f32;
-        let dy_off = if state.panel.tray_open { -2.2 } else { 2.2 };
-        crate::icons::draw_thick_line(&mut mb, acx - 4.0, acy - dy_off, acx, acy + dy_off, 1.0, fg_prim);
-        crate::icons::draw_thick_line(&mut mb, acx, acy + dy_off, acx + 4.0, acy - dy_off, 1.0, fg_prim);
-        state
-            .panel
-            .hit_regions
-            .push((tray_global, ClickTarget::ToggleTrayDrawer));
-
-        // Compact OKay AdShield pill (shield icon + blocked counter)
-        let shield_txt = if state.adshield.enabled {
-            format!("{}", state.adshield.blocked_count)
-        } else {
-            "Off".to_string()
-        };
-        let shield_txt_w = mb.measure_text_px(&shield_txt, 11.5);
-        let shield_w = 24 + shield_txt_w + 8;
-        let shield_x = tray_x - shield_w - 6;
-        let shield_global = Rectangle::new(
-            (output_geo.loc.x + shield_x, output_geo.loc.y + 3).into(),
-            (shield_w, mb_h - 6).into(),
-        );
-        let shield_bg = if state.adshield.enabled {
-            if rect_contains(shield_global, pointer_x, pointer_y) {
-                [accent[0], accent[1], accent[2], 96]
-            } else {
-                [accent[0], accent[1], accent[2], 54]
+        // Status groups, laid out right -> left from the clock.
+        let mut rx = clock_x;
+        let mut tray_anchor_x = clock_x;
+        for group in groups.iter() {
+            rx -= GROUP_GAP - ITEM_GAP;
+            for &(item, w) in group {
+                let x = rx - ITEM_GAP - w;
+                rx = x;
+                let rect = item_rect(x, w);
+                let gcx = (x + w / 2) as f32;
+                let active = match item {
+                    StatusItem::ControlCenter => state.overlays.control_center_open,
+                    StatusItem::Notifications => state.overlays.notif_drawer_open,
+                    StatusItem::SysMon => state.overlays.sysmon_popup_open,
+                    StatusItem::Extras => extras_open,
+                    StatusItem::ColorPicker => state.overlays.color_picker_active,
+                    StatusItem::RunningApps => state.panel.tray_open,
+                    StatusItem::Sound | StatusItem::AdShield | StatusItem::Brightness | StatusItem::Caffeine => false,
+                };
+                if let Some(bg) = status_bg(rect, active) {
+                    mb.fill_rounded_rect_aa(x, 3, w, item_h, item_r, bg);
+                }
+                let target = match item {
+                    StatusItem::ControlCenter => {
+                        if is_primary {
+                            state.panel.topbar_cc_anchor_x = Some(output_geo.loc.x + x + w / 2);
+                        }
+                        // Two stacked switches
+                        let cc_cy = mb_h / 2;
+                        let kx = x + (w - 16) / 2;
+                        let knob_hole = if pal.light_mode { [236, 240, 248, 255] } else { [36, 40, 54, 255] };
+                        mb.fill_rounded_rect_aa(kx, cc_cy - 6, 16, 5, 3, fg_prim);
+                        mb.fill_circle_aa((kx + 12) as f32, (cc_cy - 3) as f32 - 0.5, 1.6, knob_hole);
+                        mb.fill_rounded_rect_aa(kx, cc_cy + 1, 16, 5, 3, fg_prim);
+                        mb.fill_circle_aa((kx + 4) as f32, (cc_cy + 4) as f32 - 0.5, 1.6, knob_hole);
+                        Some(ClickTarget::ToggleControlCenter)
+                    }
+                    StatusItem::Notifications => {
+                        crate::icons::draw_bell_glyph(&mut mb, gcx, cy_f, glyph_sc, fg_prim);
+                        if !state.overlays.notifications.is_empty() || !state.overlays.history.is_empty() {
+                            mb.fill_circle_aa(gcx + 7.0, cy_f - 6.0, 2.5, [accent[0], accent[1], accent[2], 255]);
+                        }
+                        Some(ClickTarget::ToggleNotifDrawer)
+                    }
+                    StatusItem::Sound => {
+                        // Scroll = +/-5%, click = mute.
+                        if is_primary {
+                            state.panel.topbar_volume_rect = Some(rect);
+                        }
+                        let content_w = 18 + bat_extra_w;
+                        let cx0 = x + (w - content_w) / 2;
+                        crate::icons::draw_speaker_glyph(
+                            &mut mb,
+                            cx0 as f32,
+                            cy_f,
+                            state.panel.volume_muted,
+                            glyph_sc * 0.95,
+                            fg_prim,
+                        );
+                        if let (Some(bat_pct), Some(b_str)) = (state.panel.battery_percent, bat_txt.as_ref()) {
+                            let bx = cx0 + 24;
+                            crate::icons::draw_battery_glyph(&mut mb, bx, mb_h / 2, bat_pct, fg_prim);
+                            mb.draw_text_px(bx + 21, center_text_y(val_sz), b_str, val_sz, fg_prim);
+                        }
+                        Some(ClickTarget::ToggleMute)
+                    }
+                    StatusItem::SysMon => {
+                        if is_primary {
+                            state.panel.topbar_sysmon_rect = Some(rect);
+                        }
+                        let ty = center_text_y(val_sz);
+                        let mut sx = x + (w - sys_content_w) / 2;
+                        crate::icons::draw_cpu_glyph(&mut mb, (sx + 8) as f32, cy_f, glyph_sc * 0.8, fg_prim);
+                        sx += 20;
+                        mb.draw_text_px(sx, ty, &cpu_txt, val_sz, fg_sec);
+                        sx += cpu_tw + 10;
+                        crate::icons::draw_memory_glyph(&mut mb, (sx + 8) as f32, cy_f, glyph_sc * 0.85, fg_prim);
+                        sx += 20;
+                        mb.draw_text_px(sx, ty, &ram_txt, val_sz, fg_sec);
+                        Some(ClickTarget::ToggleSysMonPopup)
+                    }
+                    StatusItem::AdShield => {
+                        let shield_col = if state.adshield.enabled {
+                            if pal.light_mode { [22, 148, 86, 255] } else { [140, 244, 180, 255] }
+                        } else {
+                            fg_sec
+                        };
+                        let content_w = 18 + 4 + shield_txt_w;
+                        let sx = x + (w - content_w) / 2;
+                        crate::icons::draw_shield_glyph(
+                            &mut mb,
+                            (sx + 9) as f32,
+                            cy_f,
+                            state.adshield.enabled,
+                            glyph_sc * 0.9,
+                            shield_col,
+                        );
+                        mb.draw_text_px(sx + 22, center_text_y(val_sz), &shield_txt, val_sz, fg_sec);
+                        Some(ClickTarget::OpenAdShieldSettings)
+                    }
+                    StatusItem::Extras => {
+                        // Chevron points toward where the extra items appear (left) / collapse back.
+                        let d = if extras_open { -2.5 } else { 2.5 };
+                        crate::icons::draw_thick_line(&mut mb, gcx + d, cy_f - 4.5, gcx - d, cy_f, 1.0, fg_prim);
+                        crate::icons::draw_thick_line(&mut mb, gcx - d, cy_f, gcx + d, cy_f + 4.5, 1.0, fg_prim);
+                        Some(ClickTarget::ToggleStatusExtras)
+                    }
+                    StatusItem::Brightness => {
+                        // Scroll adjusts screen brightness +/-5% (no click action).
+                        if is_primary {
+                            state.panel.topbar_brightness_rect = Some(rect);
+                        }
+                        let content_w = 16 + 5 + mb.measure_text_px(&bri_txt, val_sz);
+                        let sx = x + (w - content_w) / 2;
+                        crate::icons::draw_sun_glyph(&mut mb, (sx + 8) as f32, cy_f, glyph_sc * 0.9, fg_prim);
+                        mb.draw_text_px(sx + 21, center_text_y(val_sz), &bri_txt, val_sz, fg_sec);
+                        None
+                    }
+                    StatusItem::Caffeine => {
+                        let caf_fg = if state.panel.caffeine_enabled {
+                            if pal.light_mode { [180, 104, 24, 255] } else { [255, 196, 120, 255] }
+                        } else {
+                            fg_prim
+                        };
+                        crate::icons::draw_cup_glyph(
+                            &mut mb,
+                            gcx,
+                            cy_f + 1.0,
+                            glyph_sc,
+                            state.panel.caffeine_enabled,
+                            caf_fg,
+                        );
+                        Some(ClickTarget::ToggleCaffeine)
+                    }
+                    StatusItem::ColorPicker => {
+                        crate::icons::draw_pipette_glyph(&mut mb, gcx, cy_f, glyph_sc * 0.95, fg_prim);
+                        Some(ClickTarget::StartColorPicker)
+                    }
+                    StatusItem::RunningApps => {
+                        // Stacked "layers" glyph: the running-apps list.
+                        let gx = gcx.round() as i32;
+                        let gy = cy_f.round() as i32;
+                        mb.fill_rounded_rect_aa(gx - 6, gy - 1, 12, 7, 2, fg_prim);
+                        mb.fill_rounded_rect_aa(gx - 5, gy - 4, 10, 2, 1, fg_prim);
+                        mb.fill_rounded_rect_aa(gx - 4, gy - 7, 8, 2, 1, fg_prim);
+                        tray_anchor_x = x + w / 2;
+                        Some(ClickTarget::ToggleTrayDrawer)
+                    }
+                };
+                if item == StatusItem::Extras && tray_anchor_x == clock_x {
+                    tray_anchor_x = x + w / 2;
+                }
+                if let Some(t) = target {
+                    state.panel.hit_regions.push((rect, t));
+                }
             }
-        } else if rect_contains(shield_global, pointer_x, pointer_y) {
-            pill_hov
-        } else {
-            pill_bg
-        };
-        mb.fill_rounded_rect_aa(shield_x, 4, shield_w, mb_h - 8, (mb_h - 8) / 2, shield_bg);
-        let shield_col = if state.adshield.enabled {
-            if pal.light_mode { [22, 148, 86, 255] } else { [140, 244, 180, 255] }
-        } else {
-            fg_sec
-        };
-        crate::icons::draw_shield_glyph(
-            &mut mb,
-            (shield_x + 12) as f32,
-            (mb_h / 2) as f32,
-            state.adshield.enabled,
-            glyph_sc * 0.9,
-            shield_col,
-        );
-        mb.draw_text_px(
-            shield_x + 22,
-            7,
-            &shield_txt,
-            11.5,
-            fg_prim,
-        );
-        state
-            .panel
-            .hit_regions
-            .push((shield_global, ClickTarget::OpenAdShieldSettings));
+        }
 
         let mb_buf = MemoryRenderBuffer::from_slice(
             &mb.pixels,
@@ -2120,7 +2298,7 @@ pub fn render_panel_elements(
                     } else if state.workspaces.is_on_active_workspace(win) {
                         "Active".to_string()
                     } else {
-                        format!("WS {}", state.workspaces.window_workspace(&id))
+                        format!("Desktop {}", state.workspaces.window_workspace(&id))
                     };
                     bg_rows.push((title, status, Some(id)));
                 }
@@ -2133,14 +2311,14 @@ pub fn render_panel_elements(
             let tw = 288;
             let visible_rows = bg_rows.len().clamp(1, 7);
             let th = 50 + visible_rows as i32 * 36;
-            let tx = (tray_x + tray_w / 2 - tw / 2).clamp(8, (output_geo.size.w - tw - 8).max(8));
+            let tx = (tray_anchor_x - tw / 2).clamp(8, (output_geo.size.w - tw - 8).max(8));
             let ty = topbar_h + 6;
             let mut tcan = Canvas::new(tw, th);
             tcan.fill_frosted_backdrop_panel(0, 0, tw, th, 16);
-            tcan.draw_text_px(14, 12, "Background & Running Apps", 13.5, fg_prim);
+            tcan.draw_text_px(14, 12, "Running Apps", 13.5, fg_prim);
 
             if bg_rows.is_empty() {
-                tcan.draw_text_px(14, 46, "No active background apps.", 12.0, fg_sec);
+                tcan.draw_text_px(14, 46, "No apps are running.", 12.0, fg_sec);
             } else {
                 for (ri, (name, status, id_opt)) in bg_rows.into_iter().take(7).enumerate() {
                     let ry = 42 + ri as i32 * 36;
@@ -2191,7 +2369,7 @@ pub fn render_panel_elements(
 
             let anim_t = state.animations.tray_open_anim;
             if state.animations.enabled && anim_t < 0.995 {
-                let anchor_local = (tray_x + tray_w / 2 - tx).clamp(24, tw - 24);
+                let anchor_local = (tray_anchor_x - tx).clamp(24, tw - 24);
                 if let Some(elem) = crate::animation::render_topbar_genie_canvas(
                     &tcan.pixels,
                     tw,
@@ -2261,26 +2439,54 @@ pub fn render_panel_elements(
         // ====================================================================
         // B. Bottom Floating Dock (Auto-hides when any window is maximized)
         // ====================================================================
-        let pinned_apps: Vec<(LauncherItem, &str, crate::icons::VectorIconKind)> = [
-            (LauncherItem::FileManager, "FM", crate::icons::VectorIconKind::Files),
-            (LauncherItem::Terminal, ">_", crate::icons::VectorIconKind::Terminal),
-            (LauncherItem::Browser, "WB", crate::icons::VectorIconKind::Browser),
-            (LauncherItem::OkaySettings, "OS", crate::icons::VectorIconKind::Settings),
-            (LauncherItem::SystemMonitor, "SM", crate::icons::VectorIconKind::SystemMonitor),
-        ]
-        .into_iter()
-        .filter(|(item, _, _)| !state.panel.hidden_builtins.contains(item))
-        .collect();
+        let mut pins: Vec<DockPin> = Vec::new();
+        for (item, kind) in [
+            (LauncherItem::FileManager, crate::icons::VectorIconKind::Files),
+            (LauncherItem::Applications, crate::icons::VectorIconKind::GenericApp),
+            (LauncherItem::Terminal, crate::icons::VectorIconKind::Terminal),
+            (LauncherItem::Browser, crate::icons::VectorIconKind::Browser),
+            (LauncherItem::OkaySettings, crate::icons::VectorIconKind::Settings),
+            (LauncherItem::SystemMonitor, crate::icons::VectorIconKind::SystemMonitor),
+        ] {
+            if !state.panel.hidden_builtins.contains(&item) {
+                pins.push(DockPin::Builtin(item, kind));
+            }
+        }
+        for app in state.panel.custom_pinned.clone() {
+            pins.push(DockPin::Custom(app));
+        }
 
-        let custom_pinned = state.panel.custom_pinned.clone();
+        // Group running windows under their pinned app icon (macOS style); everything else goes to
+        // the window section on the right side of the Dock.
+        let app_ids: HashMap<ObjectId, String> = state
+            .space
+            .elements()
+            .filter_map(|w| {
+                let id = w.toplevel().map(|t| t.wl_surface().id())?;
+                Some((id, window_app_id(w)))
+            })
+            .collect();
+        let mut pin_windows: Vec<Vec<usize>> = vec![Vec::new(); pins.len()];
+        let mut loose_windows: Vec<usize> = Vec::new();
+        for (wi, (id_opt, _, _, _)) in ws_windows.iter().enumerate() {
+            let pin_idx = id_opt
+                .as_ref()
+                .and_then(|id| app_ids.get(id))
+                .and_then(|app| pins.iter().position(|p| dock_pin_matches(p, app, &state.panel)));
+            match pin_idx {
+                Some(pi) => pin_windows[pi].push(wi),
+                None => loose_windows.push(wi),
+            }
+        }
+
         let base_icon = state.panel.dock_icon_sz();
         let dock_pad_y = state.panel.dock_pad();
         let dock_h = state.panel.dock_h();
         let dock_radius = (dock_h / 3).clamp(12, 24);
         let icon_gap = (base_icon / 5).clamp(6, 14);
-        let divider_w = if ws_windows.is_empty() { 0 } else { 18 };
+        let divider_w = if loose_windows.is_empty() { 0 } else { 18 };
         let dock_pad_x = 16;
-        let total_icons = pinned_apps.len() + custom_pinned.len() + ws_windows.len();
+        let total_icons = pins.len() + loose_windows.len();
 
         let min_dock_w = 120.min((output_geo.size.w - 32).max(120));
         let max_dock_w = (output_geo.size.w - 32).max(min_dock_w);
@@ -2293,6 +2499,35 @@ pub fn render_panel_elements(
         let base_canvas_x_local = (output_geo.size.w - (base_pill_w + 40)) / 2;
         let dock_pill_y_local = output_geo.size.h - dock_h - DOCK_MARGIN;
         let dock_canvas_y_local = dock_pill_y_local - dock_headroom;
+
+        // Resting (un-magnified) icon slots are the Magic Lamp targets. They are recorded every frame,
+        // even while the Dock is auto-hidden, so minimizing never falls back to the screen center.
+        if is_primary {
+            state.animations.taskbar_button_rects.clear();
+            let rest_x0 = output_geo.loc.x + base_canvas_x_local + 20 + dock_pad_x;
+            let rest_y = output_geo.loc.y + dock_pill_y_local + dock_pad_y;
+            let slot = |idx: usize, extra: i32| -> Rectangle<i32, Logical> {
+                Rectangle::new(
+                    (rest_x0 + idx as i32 * (base_icon + icon_gap) + extra, rest_y).into(),
+                    (base_icon, base_icon).into(),
+                )
+            };
+            for (pi, wins) in pin_windows.iter().enumerate() {
+                for &wi in wins {
+                    if let Some(id) = &ws_windows[wi].0 {
+                        state.animations.taskbar_button_rects.insert(id.clone(), slot(pi, 0));
+                    }
+                }
+            }
+            for (li, &wi) in loose_windows.iter().enumerate() {
+                if let Some(id) = &ws_windows[wi].0 {
+                    state
+                        .animations
+                        .taskbar_button_rects
+                        .insert(id.clone(), slot(pins.len() + li, divider_w));
+                }
+            }
+        }
 
         let dock_zone_y = output_geo.loc.y + dock_pill_y_local - 24;
         let pointer_near_dock = pointer_y >= dock_zone_y
@@ -2336,24 +2571,12 @@ pub fn render_panel_elements(
             (base_icon as f32 * zoom).round() as i32
         };
 
-        let mut pinned_sizes = Vec::with_capacity(pinned_apps.len());
-        for i in 0..pinned_apps.len() {
-            pinned_sizes.push(compute_zoom(i, 0));
-        }
-        let mut custom_sizes = Vec::with_capacity(custom_pinned.len());
-        for i in 0..custom_pinned.len() {
-            custom_sizes.push(compute_zoom(pinned_apps.len() + i, 0));
-        }
-        let mut win_sizes = Vec::with_capacity(ws_windows.len());
-        for i in 0..ws_windows.len() {
-            win_sizes.push(compute_zoom(pinned_apps.len() + custom_pinned.len() + i, divider_w));
-        }
+        let pin_sizes: Vec<i32> = (0..pins.len()).map(|i| compute_zoom(i, 0)).collect();
+        let win_sizes: Vec<i32> = (0..loose_windows.len())
+            .map(|i| compute_zoom(pins.len() + i, divider_w))
+            .collect();
 
-        let sum_sizes: i32 = pinned_sizes.iter().sum::<i32>()
-            + custom_sizes.iter().sum::<i32>()
-            + win_sizes.iter().sum::<i32>();
-        let min_dock_w = 120.min((output_geo.size.w - 32).max(120));
-        let max_dock_w = (output_geo.size.w - 32).max(min_dock_w);
+        let sum_sizes: i32 = pin_sizes.iter().sum::<i32>() + win_sizes.iter().sum::<i32>();
         let dock_pill_w = (dock_pad_x * 2
             + sum_sizes
             + (total_icons as i32 - 1).max(0) * icon_gap
@@ -2366,16 +2589,17 @@ pub fn render_panel_elements(
         let dock_pill_x_in_canvas = 20;
         let dock_pill_y_in_canvas = dock_headroom;
         let dock_canvas_x_local = (output_geo.size.w - dock_canvas_w) / 2;
+        let dock_pill_global = Rectangle::new(
+            (
+                output_geo.loc.x + dock_canvas_x_local + dock_pill_x_in_canvas,
+                output_geo.loc.y + dock_pill_y_local,
+            )
+                .into(),
+            (dock_pill_w, dock_h).into(),
+        );
 
         if is_primary {
-            state.panel.dock_area_rect = Some(Rectangle::new(
-                (
-                    output_geo.loc.x + dock_canvas_x_local + dock_pill_x_in_canvas,
-                    output_geo.loc.y + dock_pill_y_local,
-                )
-                    .into(),
-                (dock_pill_w, dock_h).into(),
-            ));
+            state.panel.dock_area_rect = Some(dock_pill_global);
             state.animations.dock_center_rect = Some(Rectangle::new(
                 (
                     output_geo.loc.x + dock_canvas_x_local + dock_canvas_w / 2 - base_icon / 2,
@@ -2385,7 +2609,15 @@ pub fn render_panel_elements(
                 (base_icon, base_icon).into(),
             ));
         }
+        // Right-clicking empty Dock glass offers to bring back the Applications icon if it was removed.
+        if state.panel.hidden_builtins.contains(&LauncherItem::Applications) {
+            state.panel.right_hit_regions.push((
+                dock_pill_global,
+                PinContextAction::PinBuiltin(LauncherItem::Applications),
+            ));
+        }
 
+        // One continuous glass slab: no per-icon tiles, outlines or focus bars.
         let mut dock = Canvas::new(dock_canvas_w, dock_canvas_h);
         dock.fill_frosted_backdrop_panel(
             dock_pill_x_in_canvas,
@@ -2397,125 +2629,110 @@ pub fn render_panel_elements(
 
         let mut dx = dock_pill_x_in_canvas + dock_pad_x;
         let mut dock_tooltip: Option<(i32, i32, String)> = None;
+        let dot_y = (dock_pill_y_in_canvas + dock_h - 5) as f32;
+        let dot_col = if pal.light_mode { [30, 34, 48, 220] } else { [235, 240, 255, 225] };
 
-        for (i, (item, glyph, kind)) in pinned_apps.into_iter().enumerate() {
-            let sz = pinned_sizes[i];
-            let bounce_key = format!("pin_{}", glyph);
+        for (pi, pin) in pins.iter().enumerate() {
+            let sz = pin_sizes[pi];
+            let bounce_key = match pin {
+                DockPin::Builtin(item, _) => format!("pin_{}", item.badge()),
+                DockPin::Custom(app) => format!("pin_c_{}", app.exec),
+            };
             let bounce_y = state.animations.dock_bounce_offset(&bounce_key);
             let draw_x = dx;
             let draw_y = dock_pill_y_in_canvas + dock_pad_y - (sz - base_icon) - bounce_y;
 
-            let sys_icon_hint = match item {
-                LauncherItem::FileManager => Some(state.panel.default_file_manager.as_str()),
-                LauncherItem::Terminal => Some(state.panel.default_terminal.as_str()),
-                LauncherItem::Browser => Some(state.panel.default_browser.as_str()),
-                _ => None,
+            match pin {
+                DockPin::Builtin(LauncherItem::Applications, _) => {
+                    crate::icons::draw_applications_icon(&mut dock, draw_x, draw_y, sz);
+                }
+                DockPin::Builtin(item, kind) => {
+                    let sys_icon_hint = match item {
+                        LauncherItem::FileManager => Some(state.panel.default_file_manager.as_str()),
+                        LauncherItem::Terminal => Some(state.panel.default_terminal.as_str()),
+                        LauncherItem::Browser => Some(state.panel.default_browser.as_str()),
+                        _ => None,
+                    };
+                    crate::icons::draw_app_icon(&mut dock, draw_x, draw_y, sz, sys_icon_hint, *kind);
+                }
+                DockPin::Custom(app) => {
+                    let kind = crate::icons::VectorIconKind::from_hint(&app.name, &app.exec, false);
+                    crate::icons::draw_app_icon(&mut dock, draw_x, draw_y, sz, app.icon_name.as_deref(), kind);
+                }
+            }
+
+            // Running indicator dot (grouped windows, open Settings, open Launcher)
+            let wins = &pin_windows[pi];
+            let running = !wins.is_empty()
+                || matches!(pin, DockPin::Builtin(LauncherItem::OkaySettings, _)) && state.settings.open
+                || matches!(pin, DockPin::Builtin(LauncherItem::Applications, _)) && state.panel.launcher_open;
+            if running {
+                dock.fill_circle_aa((dx + sz / 2) as f32, dot_y, 2.4, dot_col);
+            }
+
+            let hit_global = Rectangle::new(
+                (
+                    output_geo.loc.x + dock_canvas_x_local + draw_x,
+                    output_geo.loc.y + dock_canvas_y_local + draw_y,
+                )
+                    .into(),
+                (sz, sz + 10).into(),
+            );
+            if rect_contains(hit_global, pointer_x, pointer_y) {
+                let label = match pin {
+                    DockPin::Builtin(item, _) => item.label().to_string(),
+                    DockPin::Custom(app) => app.name.clone(),
+                };
+                dock_tooltip = Some((
+                    dock_canvas_x_local + draw_x + sz / 2,
+                    dock_canvas_y_local + draw_y - 32,
+                    label,
+                ));
+            }
+
+            // Clicking a pinned app with open windows brings its window back (restores if minimized)
+            let grouped_target = wins
+                .iter()
+                .find(|&&wi| ws_windows[wi].2)
+                .or_else(|| wins.iter().find(|&&wi| !ws_windows[wi].3))
+                .or_else(|| wins.first())
+                .and_then(|&wi| ws_windows[wi].0.clone());
+            let (click, right) = match pin {
+                DockPin::Builtin(item, _) => (
+                    grouped_target
+                        .map(ClickTarget::FocusWindow)
+                        .unwrap_or(ClickTarget::PinnedApp(*item)),
+                    PinContextAction::UnpinBuiltin(*item),
+                ),
+                DockPin::Custom(app) => (
+                    grouped_target
+                        .map(ClickTarget::FocusWindow)
+                        .unwrap_or_else(|| ClickTarget::LaunchDesktopApp(app.exec.clone())),
+                    PinContextAction::UnpinCustom(app.exec.clone()),
+                ),
             };
-            crate::icons::draw_app_icon(&mut dock, draw_x, draw_y, sz, sys_icon_hint, kind);
-
-            // Active indicator dot underneath Settings if open
-            if item == LauncherItem::OkaySettings && state.settings.open {
-                dock.fill_circle_aa(
-                    (dx + sz / 2) as f32,
-                    (dock_pill_y_in_canvas + dock_h - 5) as f32,
-                    2.5,
-                    [235, 240, 255, 235],
-                );
-            }
-
-            let hit_global = Rectangle::new(
-                (
-                    output_geo.loc.x + dock_canvas_x_local + draw_x,
-                    output_geo.loc.y + dock_canvas_y_local + draw_y,
-                )
-                    .into(),
-                (sz, sz + 10).into(),
-            );
-            if rect_contains(hit_global, pointer_x, pointer_y) {
-                dock_tooltip = Some((
-                    dock_canvas_x_local + draw_x + sz / 2,
-                    dock_canvas_y_local + draw_y - 32,
-                    item.label().to_string(),
-                ));
-            }
-            state
-                .panel
-                .hit_regions
-                .push((hit_global, ClickTarget::PinnedApp(item)));
-            state
-                .panel
-                .right_hit_regions
-                .push((hit_global, PinContextAction::UnpinBuiltin(item)));
+            state.panel.hit_regions.push((hit_global, click));
+            state.panel.right_hit_regions.push((hit_global, right));
 
             dx += sz + icon_gap;
         }
 
-        // User-pinned custom apps from Desktop Icon Context Menu
-        for (i, app) in custom_pinned.iter().enumerate() {
-            let sz = custom_sizes[i];
-            let draw_x = dx;
-            let draw_y = dock_pill_y_in_canvas + dock_pad_y - (sz - base_icon);
-            let kind = crate::icons::VectorIconKind::from_hint(&app.name, &app.exec, false);
-            crate::icons::draw_app_icon(&mut dock, draw_x, draw_y, sz, app.icon_name.as_deref(), kind);
-
-            let hit_global = Rectangle::new(
-                (
-                    output_geo.loc.x + dock_canvas_x_local + draw_x,
-                    output_geo.loc.y + dock_canvas_y_local + draw_y,
-                )
-                    .into(),
-                (sz, sz + 10).into(),
-            );
-            if rect_contains(hit_global, pointer_x, pointer_y) {
-                dock_tooltip = Some((
-                    dock_canvas_x_local + draw_x + sz / 2,
-                    dock_canvas_y_local + draw_y - 32,
-                    app.name.clone(),
-                ));
-            }
-            state
-                .panel
-                .hit_regions
-                .push((hit_global, ClickTarget::LaunchDesktopApp(app.exec.clone())));
-            state
-                .panel
-                .right_hit_regions
-                .push((hit_global, PinContextAction::UnpinCustom(app.exec.clone())));
-            dx += sz + icon_gap;
-        }
-
-        // Vertical glass divider before open windows
-        if !ws_windows.is_empty() {
+        // Hairline divider + window section (unpinned apps and their minimized windows)
+        if !loose_windows.is_empty() {
             dock.fill_rect_blend(
                 dx + 2,
                 dock_pill_y_in_canvas + 12,
                 1,
                 dock_h - 24,
-                [255, 255, 255, 42],
+                pal.divider(),
             );
             dx += divider_w;
 
-            for (idx, (win_id, title, is_focused, is_min)) in ws_windows.iter().enumerate() {
-                let sz = win_sizes[idx];
+            for (li, &wi) in loose_windows.iter().enumerate() {
+                let (win_id, title, is_focused, is_min) = &ws_windows[wi];
+                let sz = win_sizes[li];
                 let draw_x = dx;
                 let draw_y = dock_pill_y_in_canvas + dock_pad_y - (sz - base_icon);
-
-                // Always record resting dock icon rect so minimize/unminimize animations
-                // land directly on this app's Dock icon regardless of window position.
-                let resting_dock_rect = Rectangle::new(
-                    (
-                        output_geo.loc.x + dock_canvas_x_local + draw_x,
-                        output_geo.loc.y + dock_pill_y_local + 8,
-                    )
-                        .into(),
-                    (sz, base_icon).into(),
-                );
-                if let Some(id) = win_id {
-                    state
-                        .animations
-                        .taskbar_button_rects
-                        .insert(id.clone(), resting_dock_rect);
-                }
 
                 if dx + sz > dock_pill_x_in_canvas + dock_pill_w - 8 {
                     continue;
@@ -2542,25 +2759,25 @@ pub fn render_panel_elements(
                     ));
                 }
 
-                let kind = crate::icons::VectorIconKind::from_hint(title, title, false);
-                crate::icons::draw_app_icon(&mut dock, draw_x, draw_y, sz, Some(title), kind);
-                if *is_focused {
-                    dock.fill_rounded_rect_aa(draw_x, draw_y, sz, 3, 2, [accent[0], accent[1], accent[2], 220]);
-                }
+                let app_hint = win_id
+                    .as_ref()
+                    .and_then(|id| app_ids.get(id))
+                    .cloned()
+                    .unwrap_or_default();
+                let kind = crate::icons::VectorIconKind::from_hint(title, &app_hint, false);
+                let icon_hint = if app_hint.is_empty() { title.as_str() } else { app_hint.as_str() };
+                crate::icons::draw_app_icon(&mut dock, draw_x, draw_y, sz, Some(icon_hint), kind);
 
-                // Glowing active indicator dot beneath every open window in the Dock
-                let dot_col = if *is_focused {
-                    [255, 255, 255, 250]
-                } else if *is_min {
-                    [160, 168, 192, 160]
+                let this_dot = if *is_min {
+                    [dot_col[0], dot_col[1], dot_col[2], 120]
                 } else {
-                    [210, 218, 238, 215]
+                    dot_col
                 };
                 dock.fill_circle_aa(
                     (dx + sz / 2) as f32,
-                    (dock_pill_y_in_canvas + dock_h - 5) as f32,
-                    if *is_focused { 2.8 } else { 2.2 },
-                    dot_col,
+                    dot_y,
+                    if *is_focused { 2.6 } else { 2.2 },
+                    this_dot,
                 );
 
                 if let Some(id) = win_id {
@@ -2613,8 +2830,8 @@ pub fn render_panel_elements(
             }
         }
         if let Some((tip_cx, tip_y, tip_label)) = dock_tooltip {
-            let short_tip: String = tip_label.chars().take(28).collect();
             let tmp = Canvas::new(1, 1);
+            let short_tip = tmp.ellipsize(&tip_label, 11.5, 218);
             let tw = (tmp.measure_text_px(&short_tip, 11.5) + 22).clamp(56, 240);
             let th = 26;
             let tx = (tip_cx - tw / 2).clamp(8, (output_geo.size.w - tw - 8).max(8));
@@ -2652,29 +2869,29 @@ pub fn render_panel_elements(
             if is_primary {
                 let rows: Vec<(&str, &str, ClickTarget, bool)> = match menu_kind {
                     TopBarMenu::File => vec![
-                        ("New Terminal", "Super+Ret", ClickTarget::PinnedApp(LauncherItem::Terminal), false),
-                        ("File Manager", "", ClickTarget::PinnedApp(LauncherItem::FileManager), true),
+                        ("New Terminal Window", "Super+Return", ClickTarget::PinnedApp(LauncherItem::Terminal), false),
+                        ("Open Files", "", ClickTarget::PinnedApp(LauncherItem::FileManager), true),
                         ("Take Screenshot", "Super+S", ClickTarget::PinnedApp(LauncherItem::Screenshot), false),
-                        ("Area Screenshot", "Super+Sh+S", ClickTarget::AreaScreenshot, true),
-                        ("Reload Config", "", ClickTarget::PinnedApp(LauncherItem::ReloadConfig), false),
+                        ("Screenshot Selection", "Super+Shift+S", ClickTarget::AreaScreenshot, true),
+                        ("Reload Configuration", "", ClickTarget::PinnedApp(LauncherItem::ReloadConfig), false),
                         ("Lock Screen", "Super+L", ClickTarget::PowerLock, false),
                     ],
                     TopBarMenu::View => vec![
-                        ("Window Overview", "Super+O", ClickTarget::ToggleOverview, false),
-                        ("Cycle Tiling Layout", "Super+T", ClickTarget::ToggleTiling, true),
-                        ("Toggle Desktop Icons", "", ClickTarget::ToggleDesktopIcons, false),
+                        ("Show All Windows", "Super+O", ClickTarget::ToggleOverview, false),
+                        ("Next Tiling Layout", "Super+T", ClickTarget::ToggleTiling, true),
+                        ("Show Desktop Icons", "", ClickTarget::ToggleDesktopIcons, false),
                         ("Reload Wallpaper", "", ClickTarget::ReloadWallpaper, false),
                     ],
                     TopBarMenu::Window => vec![
-                        ("Minimize Focused", "Super+M", ClickTarget::WinMinimize, false),
-                        ("Maximize / Restore", "", ClickTarget::WinMaximize, false),
-                        ("Toggle Always on Top", "Super+A", ClickTarget::WinPin, true),
-                        ("Center Floating Window", "Super+C", ClickTarget::WinCenter, false),
-                        ("Move to Next Workspace", "", ClickTarget::WinNextWs, true),
+                        ("Minimize", "Super+M", ClickTarget::WinMinimize, false),
+                        ("Zoom", "", ClickTarget::WinMaximize, false),
+                        ("Keep on Top", "Super+A", ClickTarget::WinPin, true),
+                        ("Center", "Super+C", ClickTarget::WinCenter, false),
+                        ("Move to Next Desktop", "", ClickTarget::WinNextWs, true),
                         ("Close Window", "Super+Q", ClickTarget::WinClose, false),
                     ],
                     TopBarMenu::Help => vec![
-                        ("OKay System Settings", "Super+I", ClickTarget::ToggleSettings, false),
+                        ("System Settings", "Super+I", ClickTarget::ToggleSettings, false),
                         ("Keyboard Shortcuts", "", ClickTarget::OpenSettingsTab(crate::settings::SettingsTab::Shortcuts), false),
                     ],
                 };
@@ -2809,13 +3026,14 @@ pub fn render_panel_elements(
         } else {
             [42, 44, 60, 235]
         };
-        let start_fg = if state.panel.launcher_open {
-            contrast_fg(accent)
-        } else {
-            [244, 246, 254, 255]
-        };
         canvas.fill_rounded_rect_aa(cursor_x, 4, start_w, bar_h - 8, 7, start_bg);
-        canvas.draw_text_px(cursor_x + 14, 9, "OKay", 13.5, start_fg);
+        crate::icons::draw_okay_logo(
+            &mut canvas,
+            (cursor_x + start_w / 2) as f32,
+            bar_h as f32 * 0.5,
+            (bar_h as f32 * 0.3).clamp(7.0, 11.0),
+            if state.panel.launcher_open { [248, 250, 255] } else { accent },
+        );
         state
             .panel
             .hit_regions
@@ -2823,6 +3041,7 @@ pub fn render_panel_elements(
         cursor_x += start_w + 10;
 
         if state.panel.show_workspaces {
+            let ws_x0 = cursor_x;
             for ws in 1..=9 {
                 let ws_w = 22;
                 let is_active = state.workspaces.active == ws;
@@ -2849,6 +3068,12 @@ pub fn render_panel_elements(
                     .hit_regions
                     .push((ws_global, ClickTarget::Workspace(ws)));
                 cursor_x += ws_w + 4;
+            }
+            if is_primary {
+                state.panel.topbar_workspaces_rect = Some(Rectangle::new(
+                    (output_geo.loc.x + ws_x0, output_geo.loc.y + bar_y_local).into(),
+                    (cursor_x - ws_x0, bar_h).into(),
+                ));
             }
             cursor_x += 8;
         }
@@ -2987,7 +3212,7 @@ pub fn render_panel_elements(
 
         // Header + Centered Search Bar
         menu_canvas.draw_text_px(20, 14, "Applications", 16.0, fg_prim);
-        let hint_badge = "Right-click app to Pin to Dock";
+        let hint_badge = "Right-click an app to keep it in the Dock";
         let hbw = menu_canvas.measure_text_px(hint_badge, 11.0);
         menu_canvas.fill_rounded_rect_aa(
             menu_w - hbw - 34,
@@ -3018,7 +3243,7 @@ pub fn render_panel_elements(
             );
         }
         let search_txt = if state.panel.search_query.is_empty() {
-            "Search applications & commands...".to_string()
+            "Search".to_string()
         } else {
             format!("{}|", state.panel.search_query)
         };
@@ -3077,6 +3302,7 @@ pub fn render_panel_elements(
                         LauncherItem::OkaySettings | LauncherItem::ReloadConfig => {
                             crate::icons::VectorIconKind::Settings
                         }
+                        LauncherItem::Applications => crate::icons::VectorIconKind::GenericApp,
                     };
                     let sys_hint = match item {
                         LauncherItem::FileManager => Some(state.panel.default_file_manager.as_str()),
@@ -3098,14 +3324,12 @@ pub fn render_panel_elements(
                         .panel
                         .hit_regions
                         .push((cell_global, ClickTarget::LaunchItem(item)));
-                    if state.panel.hidden_builtins.contains(&item) {
-                        // Allow re-pinning if unpinned? Keep UnpinBuiltin if visible
+                    let pin_act = if state.panel.hidden_builtins.contains(&item) {
+                        PinContextAction::PinBuiltin(item)
                     } else {
-                        state
-                            .panel
-                            .right_hit_regions
-                            .push((cell_global, PinContextAction::UnpinBuiltin(item)));
-                    }
+                        PinContextAction::UnpinBuiltin(item)
+                    };
+                    state.panel.right_hit_regions.push((cell_global, pin_act));
                 }
                 GridEntry::Desktop(app) => {
                     let kind = crate::icons::VectorIconKind::from_hint(&app.name, &app.exec, false);
@@ -3141,15 +3365,15 @@ pub fn render_panel_elements(
             }
         }
 
-        // Bottom Power & Session Bar (`Lock`, `Sleep`, `Reboot`, `Power Off`, `Exit DE`)
+        // Bottom Power & Session Bar (`Lock`, `Sleep`, `Restart`, `Shut Down`, `Log Out`)
         let fy = menu_h - MENU_FOOTER_HEIGHT + 10;
         menu_canvas.fill_rect_blend(20, fy - 10, menu_w - 40, 1, pal.divider());
         let power_btns: [(&str, ClickTarget, [u8; 4]); 5] = [
             ("Lock", ClickTarget::PowerLock, pill_bg),
             ("Sleep", ClickTarget::PowerSuspend, pill_bg),
-            ("Reboot", ClickTarget::PowerReboot, pill_bg),
-            ("Power Off", ClickTarget::PowerShutdown, [215, 68, 86, 175]),
-            ("Exit DE", ClickTarget::PowerExit, pill_bg),
+            ("Restart", ClickTarget::PowerReboot, pill_bg),
+            ("Shut Down", ClickTarget::PowerShutdown, [215, 68, 86, 175]),
+            ("Log Out", ClickTarget::PowerExit, pill_bg),
         ];
         let btn_w = 114i32;
         let btn_gap = 12i32;
@@ -3261,7 +3485,15 @@ pub fn render_panel_elements(
     // 7. Render Pin / Unpin Context Menu for Dock & Launcher Apps (ALWAYS topmost above Launcher & Dock)
     if let Some((pos, ref pin_action)) = state.panel.pin_context_menu.clone() {
         if is_primary {
-            let cw = 168;
+            let label = match pin_action {
+                PinContextAction::PinApp(_) => "Keep in Dock".to_string(),
+                PinContextAction::PinBuiltin(item) => format!("Keep {} in Dock", item.label()),
+                PinContextAction::UnpinBuiltin(_) | PinContextAction::UnpinCustom(_) => {
+                    "Remove from Dock".to_string()
+                }
+            };
+            let label = label.as_str();
+            let cw = (Canvas::new(1, 1).measure_text_px(label, 12.5) + 40).max(168);
             let ch = 46;
             let cx = (pos.x - output_geo.loc.x).clamp(8, (output_geo.size.w - cw - 8).max(8));
             let cy = (pos.y - output_geo.loc.y - ch - 6)
@@ -3269,12 +3501,6 @@ pub fn render_panel_elements(
 
             let mut ctx = Canvas::new(cw, ch);
             ctx.fill_frosted_backdrop_panel(0, 0, cw, ch, 16);
-            let label = match pin_action {
-                PinContextAction::PinApp(_) => "Pin to Dock",
-                PinContextAction::UnpinBuiltin(_) | PinContextAction::UnpinCustom(_) => {
-                    "Unpin from Dock"
-                }
-            };
             let btn_rect = Rectangle::new(
                 (output_geo.loc.x + cx + 6, output_geo.loc.y + cy + 6).into(),
                 (cw - 12, ch - 12).into(),
@@ -3446,19 +3672,18 @@ pub fn render_titlebar_element(
         // Centered window title
         let mut title = window_title_str(window);
         if is_pinned {
-            title = format!("[PIN] {}", title);
+            title = format!("{} — On Top", title);
         }
-        let avail_title_w = (tb_w - 144).max(32);
-        let max_chars = (avail_title_w / 8).max(1) as usize;
-        let short_title: String = title.chars().take(max_chars).collect();
-        let title_w = canvas.measure_text_px(&short_title, 13.0);
-        let title_x = ((tb_w - title_w) / 2).max(74);
+        let avail_title_w = (tb_w - 160).max(32);
+        let short_title = canvas.ellipsize_bold(&title, 13.0, avail_title_w);
+        let title_w = canvas.measure_text_bold_px(&short_title, 13.0);
+        let title_x = ((tb_w - title_w) / 2).max(80);
         let title_fg = if is_focused {
             pal.fg_primary()
         } else {
             pal.fg_secondary()
         };
-        canvas.draw_text_px(title_x, 7, &short_title, 13.0, title_fg);
+        canvas.draw_text_bold_px(title_x, (tb_h - 14) / 2, &short_title, 13.0, title_fg);
     }
 
     let buf = MemoryRenderBuffer::from_slice(
@@ -4052,14 +4277,50 @@ impl Canvas {
         self.fill_rect(x + w - 1, y, 1, h, color);
     }
 
-    /// Dark drop shadow exclusively for desktop wallpaper icon labels (`rgba(0, 0, 0, 0.65)`).
+    /// Soft drop shadow exclusively for desktop wallpaper icon labels.
     pub fn draw_text_shadowed(&mut self, start_x: i32, start_y: i32, text: &str, px_size: f32, color: [u8; 4]) {
-        self.draw_text_px(start_x, start_y + 1, text, px_size, [0, 0, 0, 166]);
+        // Soft halo (approximated blur) + gentle 1px drop for legibility on any wallpaper
+        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 2)] {
+            self.draw_text_px(start_x + dx, start_y + dy, text, px_size, [0, 0, 0, 46]);
+        }
+        self.draw_text_px(start_x, start_y + 1, text, px_size, [0, 0, 0, 120]);
         self.draw_text_px(start_x, start_y, text, px_size, color);
     }
 
     pub fn measure_text_px(&self, text: &str, px_size: f32) -> i32 {
         self.measure_text_weight(text, px_size, false)
+    }
+
+    /// Shortens `text` with a trailing `…` so it fits in `max_w` pixels (regular weight).
+    pub fn ellipsize(&self, text: &str, px_size: f32, max_w: i32) -> String {
+        self.ellipsize_weight(text, px_size, max_w, false)
+    }
+
+    /// Shortens `text` with a trailing `…` so it fits in `max_w` pixels (bold weight).
+    pub fn ellipsize_bold(&self, text: &str, px_size: f32, max_w: i32) -> String {
+        self.ellipsize_weight(text, px_size, max_w, true)
+    }
+
+    fn ellipsize_weight(&self, text: &str, px_size: f32, max_w: i32, bold: bool) -> String {
+        if max_w <= 0 {
+            return String::new();
+        }
+        if self.measure_text_weight(text, px_size, bold) <= max_w {
+            return text.to_string();
+        }
+        // Fall back to three dots if the active font has no U+2026 glyph
+        let ell = if self.measure_text_weight("…", px_size, bold) > 0 { "…" } else { "..." };
+        let ell_w = self.measure_text_weight(ell, px_size, bold);
+        let mut out = String::new();
+        for ch in text.chars() {
+            out.push(ch);
+            if self.measure_text_weight(&out, px_size, bold) + ell_w > max_w {
+                out.pop();
+                break;
+            }
+        }
+        let trimmed = out.trim_end().to_string();
+        format!("{}{}", trimmed, ell)
     }
 
     pub fn measure_text_bold_px(&self, text: &str, px_size: f32) -> i32 {

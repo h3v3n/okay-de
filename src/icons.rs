@@ -974,3 +974,413 @@ pub fn draw_shield_glyph(canvas: &mut Canvas, cx: f32, cy: f32, active: bool, sc
         draw_thick_line(canvas, cx - 0.5 * s, cy + 2.2 * s, cx + 2.6 * s, cy - 1.8 * s, 0.8 * s, chk_col);
     }
 }
+
+// ============================================================================
+// Monochrome status glyphs (Top Bar, Control Center, Settings sidebar)
+// All glyphs are centered at `(cx, cy)` and designed on a ~16px grid scaled by `scale`.
+// ============================================================================
+
+/// Processor chip: outlined die with a solid core and pins on every side.
+pub fn draw_cpu_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    let half = 4.6 * s;
+    let x = (cx - half).round() as i32;
+    let y = (cy - half).round() as i32;
+    let d = (half * 2.0).round() as i32;
+    let r = (2.0 * s).round() as i32;
+    canvas.stroke_rounded_rect_aa(x, y, d, d, r, color);
+    canvas.stroke_rounded_rect_aa(x + 1, y + 1, d - 2, d - 2, (r - 1).max(1), color);
+    let core = (3.6 * s).round().max(2.0) as i32;
+    canvas.fill_rounded_rect_aa(
+        (cx - core as f32 * 0.5).round() as i32,
+        (cy - core as f32 * 0.5).round() as i32,
+        core,
+        core,
+        1,
+        color,
+    );
+    for k in [-2.4f32, 0.0, 2.4] {
+        let o = k * s;
+        draw_thick_line(canvas, cx + o, cy - half - 2.2 * s, cx + o, cy - half, 0.55 * s, color);
+        draw_thick_line(canvas, cx + o, cy + half, cx + o, cy + half + 2.2 * s, 0.55 * s, color);
+        draw_thick_line(canvas, cx - half - 2.2 * s, cy + o, cx - half, cy + o, 0.55 * s, color);
+        draw_thick_line(canvas, cx + half, cy + o, cx + half + 2.2 * s, cy + o, 0.55 * s, color);
+    }
+}
+
+/// Memory module: horizontal stick with contact notches.
+pub fn draw_memory_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    let w = (14.0 * s).round() as i32;
+    let h = (7.0 * s).round().max(4.0) as i32;
+    let x = (cx - w as f32 * 0.5).round() as i32;
+    let y = (cy - h as f32 * 0.5 - 1.0 * s).round() as i32;
+    canvas.fill_rounded_rect_aa(x, y, w, h, (1.6 * s).round() as i32, color);
+    for k in 0..4 {
+        let px = cx - 5.4 * s + k as f32 * 3.6 * s;
+        draw_thick_line(canvas, px, cy + h as f32 * 0.5, px, cy + h as f32 * 0.5 + 2.0 * s, 0.6 * s, color);
+    }
+}
+
+/// Eyedropper / pipette pointing down-left.
+pub fn draw_pipette_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    // Squeeze bulb (top-right)
+    canvas.fill_circle_aa(cx + 4.2 * s, cy - 4.2 * s, 2.6 * s, color);
+    // Collar
+    draw_thick_line(canvas, cx + 0.8 * s, cy - 4.6 * s, cx + 4.6 * s, cy - 0.8 * s, 1.0 * s, color);
+    // Glass tube toward the tip
+    draw_thick_line(canvas, cx + 2.4 * s, cy - 2.4 * s, cx - 4.4 * s, cy + 4.4 * s, 0.95 * s, color);
+    // Tip drop
+    canvas.fill_circle_aa(cx - 5.4 * s, cy + 5.4 * s, 0.9 * s, color);
+}
+
+/// Coffee cup with handle and steam (Caffeine / keep-awake).
+pub fn draw_cup_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, filled: bool, color: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    let w = (9.0 * s).round() as i32;
+    let h = (7.0 * s).round() as i32;
+    let x = (cx - 6.0 * s).round() as i32;
+    let y = (cy - 1.5 * s).round() as i32;
+    if filled {
+        canvas.fill_rounded_rect_aa(x, y, w, h, (2.2 * s).round() as i32, color);
+    } else {
+        canvas.stroke_rounded_rect_aa(x, y, w, h, (2.2 * s).round() as i32, color);
+        canvas.stroke_rounded_rect_aa(x + 1, y + 1, w - 2, h - 2, (1.6 * s).round() as i32, [color[0], color[1], color[2], color[3] / 2]);
+    }
+    // Handle
+    draw_arc_aa(canvas, cx + 3.4 * s, cy + 2.0 * s, 2.0 * s, -80.0, 80.0, 0.6 * s, color);
+    // Steam
+    for k in [-3.4f32, -0.6] {
+        let sx = cx + k * s;
+        draw_thick_line(canvas, sx, cy - 3.0 * s, sx + 0.8 * s, cy - 4.6 * s, 0.5 * s, color);
+        draw_thick_line(canvas, sx + 0.8 * s, cy - 4.6 * s, sx, cy - 6.2 * s, 0.5 * s, color);
+    }
+}
+
+/// Sun with rays (brightness / light appearance).
+pub fn draw_sun_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    canvas.fill_circle_aa(cx, cy, 3.0 * s, color);
+    for k in 0..8 {
+        let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+        let (sn, cs) = ang.sin_cos();
+        draw_thick_line(canvas, cx + cs * 5.0 * s, cy + sn * 5.0 * s, cx + cs * 6.8 * s, cy + sn * 6.8 * s, 0.6 * s, color);
+    }
+}
+
+/// Crescent moon (dark appearance), rasterized as `circle A minus circle B` coverage so it works
+/// on any (including translucent) background.
+pub fn draw_moon_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    let ra = 5.6 * s;
+    let (bx, by, rb) = (cx + 2.8 * s, cy - 2.2 * s, 4.6 * s);
+    let x0 = (cx - ra - 1.0).floor() as i32;
+    let x1 = (cx + ra + 1.0).ceil() as i32;
+    let y0 = (cy - ra - 1.0).floor() as i32;
+    let y1 = (cy + ra + 1.0).ceil() as i32;
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let cov_a = (ra - ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() + 0.5).clamp(0.0, 1.0);
+            let cov_b = (rb - ((fx - bx).powi(2) + (fy - by).powi(2)).sqrt() + 0.5).clamp(0.0, 1.0);
+            blend_aa_px(canvas, px, py, cov_a * (1.0 - cov_b), color);
+        }
+    }
+}
+
+/// 3x3 grid of rounded dots (Applications / Launchpad).
+pub fn draw_grid_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
+    let s = scale.clamp(0.6, 4.0);
+    for r in -1..=1 {
+        for c in -1..=1 {
+            let d = (3.2 * s).round().max(2.0) as i32;
+            let x = (cx + c as f32 * 4.8 * s - d as f32 * 0.5).round() as i32;
+            let y = (cy + r as f32 * 4.8 * s - d as f32 * 0.5).round() as i32;
+            canvas.fill_rounded_rect_aa(x, y, d, d, (1.0 * s).round().max(1.0) as i32, color);
+        }
+    }
+}
+
+/// Two sparkle stars (animation / effects).
+pub fn draw_sparkle_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    let star = |canvas: &mut Canvas, x: f32, y: f32, r: f32| {
+        draw_thick_line(canvas, x, y - r, x, y + r, 0.55 * s, color);
+        draw_thick_line(canvas, x - r, y, x + r, y, 0.55 * s, color);
+        canvas.fill_circle_aa(x, y, r * 0.32, color);
+    };
+    star(canvas, cx - 1.6 * s, cy + 1.0 * s, 5.0 * s);
+    star(canvas, cx + 4.2 * s, cy - 4.0 * s, 2.6 * s);
+}
+
+/// Gear with a see-through hub (Settings shortcut glyph), coverage-based for any background.
+pub fn draw_gear_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    let body = 4.8 * s;
+    let hole = 2.0 * s;
+    let teeth: Vec<(f32, f32)> = (0..8)
+        .map(|k| {
+            let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+            (cx + ang.cos() * 5.2 * s, cy + ang.sin() * 5.2 * s)
+        })
+        .collect();
+    let tooth_r = 1.6 * s;
+    let ext = 5.2 * s + tooth_r + 1.0;
+    for py in (cy - ext).floor() as i32..=(cy + ext).ceil() as i32 {
+        for px in (cx - ext).floor() as i32..=(cx + ext).ceil() as i32 {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let dc = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            let mut cov = (body - dc + 0.5).clamp(0.0, 1.0);
+            for (tx, ty) in &teeth {
+                let dt = ((fx - tx).powi(2) + (fy - ty).powi(2)).sqrt();
+                cov = cov.max((tooth_r - dt + 0.5).clamp(0.0, 1.0));
+            }
+            let cut = (hole - dc + 0.5).clamp(0.0, 1.0);
+            blend_aa_px(canvas, px, py, cov * (1.0 - cut), color);
+        }
+    }
+}
+
+/// Monitor / display outline.
+pub fn draw_display_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4], hole: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    let w = (14.0 * s).round() as i32;
+    let h = (9.5 * s).round() as i32;
+    let x = (cx - w as f32 * 0.5).round() as i32;
+    let y = (cy - 6.0 * s).round() as i32;
+    canvas.fill_rounded_rect_aa(x, y, w, h, (1.8 * s).round() as i32, color);
+    let b = (1.6 * s).round().max(1.0) as i32;
+    canvas.fill_rounded_rect_aa(x + b, y + b, w - b * 2, h - b * 2, 1, hole);
+    draw_thick_line(canvas, cx, y as f32 + h as f32, cx, cy + 5.0 * s, 0.7 * s, color);
+    draw_thick_line(canvas, cx - 3.2 * s, cy + 5.4 * s, cx + 3.2 * s, cy + 5.4 * s, 0.7 * s, color);
+}
+
+/// Computer mouse outline with wheel.
+pub fn draw_mouse_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4], hole: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    let w = (9.0 * s).round() as i32;
+    let h = (13.0 * s).round() as i32;
+    let x = (cx - w as f32 * 0.5).round() as i32;
+    let y = (cy - h as f32 * 0.5).round() as i32;
+    canvas.fill_rounded_rect_aa(x, y, w, h, w / 2, color);
+    let b = (1.4 * s).round().max(1.0) as i32;
+    canvas.fill_rounded_rect_aa(x + b, y + b, w - b * 2, h - b * 2, (w - b * 2) / 2, hole);
+    draw_thick_line(canvas, cx, cy - 4.0 * s, cx, cy - 1.6 * s, 0.6 * s, color);
+}
+
+/// Keyboard key-cap grid.
+pub fn draw_keyboard_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4], hole: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    let w = (15.0 * s).round() as i32;
+    let h = (10.0 * s).round() as i32;
+    let x = (cx - w as f32 * 0.5).round() as i32;
+    let y = (cy - h as f32 * 0.5).round() as i32;
+    canvas.fill_rounded_rect_aa(x, y, w, h, (2.0 * s).round() as i32, color);
+    for r in 0..2 {
+        for c in 0..4 {
+            canvas.fill_circle_aa(
+                cx - 4.8 * s + c as f32 * 3.2 * s,
+                cy - 1.8 * s + r as f32 * 3.0 * s,
+                0.8 * s,
+                hole,
+            );
+        }
+    }
+    canvas.fill_rounded_rect_aa(
+        (cx - 3.5 * s).round() as i32,
+        (cy + 2.6 * s).round() as i32,
+        (7.0 * s).round() as i32,
+        (1.4 * s).round().max(1.0) as i32,
+        1,
+        hole,
+    );
+}
+
+/// Info "i" inside a ring.
+pub fn draw_info_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4], hole: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    canvas.fill_circle_aa(cx, cy, 6.6 * s, color);
+    canvas.fill_circle_aa(cx, cy - 3.0 * s, 1.0 * s, hole);
+    draw_thick_line(canvas, cx, cy - 0.6 * s, cx, cy + 3.6 * s, 0.85 * s, hole);
+}
+
+/// Wrench / slider "tweaks" glyph: three horizontal sliders with knobs.
+pub fn draw_sliders_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
+    let s = scale.clamp(0.6, 2.5);
+    for (row, knob) in [(-4.0f32, 2.6f32), (0.0, -2.8), (4.0, 0.8)] {
+        draw_thick_line(canvas, cx - 6.0 * s, cy + row * s, cx + 6.0 * s, cy + row * s, 0.5 * s, color);
+        canvas.fill_circle_aa(cx + knob * s, cy + row * s, 1.7 * s, color);
+    }
+}
+
+/// Category glyph kinds used by the macOS-style System Settings sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsGlyph {
+    Appearance,
+    Displays,
+    Network,
+    Bluetooth,
+    Sound,
+    MouseKeyboard,
+    Apps,
+    About,
+    Keyboard,
+    Privacy,
+    Tweaks,
+}
+
+/// Draws a macOS System Settings-style category badge: a tinted rounded square with a white glyph.
+pub fn draw_settings_badge(canvas: &mut Canvas, x: i32, y: i32, size: i32, glyph: SettingsGlyph) {
+    let tint: [u8; 3] = match glyph {
+        SettingsGlyph::Appearance => [64, 64, 72],
+        SettingsGlyph::Displays => [52, 120, 246],
+        SettingsGlyph::Network => [52, 120, 246],
+        SettingsGlyph::Bluetooth => [52, 120, 246],
+        SettingsGlyph::Sound => [236, 72, 96],
+        SettingsGlyph::MouseKeyboard => [128, 132, 146],
+        SettingsGlyph::Apps => [88, 86, 214],
+        SettingsGlyph::About => [128, 132, 146],
+        SettingsGlyph::Keyboard => [128, 132, 146],
+        SettingsGlyph::Privacy => [48, 176, 96],
+        SettingsGlyph::Tweaks => [242, 140, 40],
+    };
+    let r = (size as f32 * 0.24).round() as i32;
+    canvas.fill_rounded_rect_aa(x, y, size, size, r, [tint[0], tint[1], tint[2], 255]);
+    let cx = x as f32 + size as f32 * 0.5;
+    let cy = y as f32 + size as f32 * 0.5;
+    let sc = size as f32 / 22.0;
+    let white = [255, 255, 255, 255];
+    let hole = [tint[0], tint[1], tint[2], 255];
+    match glyph {
+        SettingsGlyph::Appearance => {
+            // Half-filled circle (light / dark)
+            canvas.fill_circle_aa(cx, cy, 6.0 * sc, white);
+            canvas.fill_circle_aa(cx, cy, 4.6 * sc, hole);
+            let half_w = (4.6 * sc).round() as i32;
+            for py in (cy - 4.6 * sc).floor() as i32..=(cy + 4.6 * sc).ceil() as i32 {
+                let dy = py as f32 + 0.5 - cy;
+                let span = ((4.6 * sc).powi(2) - dy * dy).max(0.0).sqrt();
+                if span > 0.0 {
+                    canvas.fill_rect_blend(cx.round() as i32, py, (span.round() as i32).min(half_w), 1, white);
+                }
+            }
+        }
+        SettingsGlyph::Displays => draw_display_glyph(canvas, cx, cy, 0.95 * sc, white, hole),
+        SettingsGlyph::Network => draw_wifi_glyph(canvas, cx, cy + 4.5 * sc, 0.78 * sc, white),
+        SettingsGlyph::Bluetooth => draw_bluetooth_glyph(canvas, cx, cy, 1.0 * sc, white),
+        SettingsGlyph::Sound => draw_speaker_glyph(canvas, cx - 5.5 * sc, cy, false, 0.95 * sc, white),
+        SettingsGlyph::MouseKeyboard => draw_mouse_glyph(canvas, cx, cy, 0.95 * sc, white, hole),
+        SettingsGlyph::Apps => draw_grid_glyph(canvas, cx, cy, 0.75 * sc, white),
+        SettingsGlyph::About => draw_info_glyph(canvas, cx, cy, 0.95 * sc, white, hole),
+        SettingsGlyph::Keyboard => draw_keyboard_glyph(canvas, cx, cy, 0.95 * sc, white, hole),
+        SettingsGlyph::Privacy => draw_shield_glyph(canvas, cx, cy, false, 1.0 * sc, white),
+        SettingsGlyph::Tweaks => draw_sliders_glyph(canvas, cx, cy, 0.95 * sc, white),
+    }
+}
+
+/// Draws the Dock "Applications" (Launchpad) squircle icon: graphite gradient with a 3x3 colored grid.
+pub fn draw_applications_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
+    let s = size.max(18);
+    canvas.fill_squircle_gradient(x, y, s, [96, 100, 116], [44, 46, 58]);
+    let tiles: [[u8; 4]; 9] = [
+        [255, 95, 87, 255],
+        [254, 188, 46, 255],
+        [40, 200, 64, 255],
+        [72, 178, 255, 255],
+        [176, 112, 242, 255],
+        [236, 78, 138, 255],
+        [86, 214, 200, 255],
+        [248, 152, 56, 255],
+        [230, 234, 246, 255],
+    ];
+    let cell = s as f32 / 5.2;
+    let gap = cell * 0.32;
+    let total = cell * 3.0 + gap * 2.0;
+    let ox = x as f32 + (s as f32 - total) * 0.5;
+    let oy = y as f32 + (s as f32 - total) * 0.5;
+    let d = cell.round().max(3.0) as i32;
+    for (i, col) in tiles.iter().enumerate() {
+        let r = (i / 3) as f32;
+        let c = (i % 3) as f32;
+        canvas.fill_rounded_rect_aa(
+            (ox + c * (cell + gap)).round() as i32,
+            (oy + r * (cell + gap)).round() as i32,
+            d,
+            d,
+            (d as f32 * 0.3).round() as i32,
+            *col,
+        );
+    }
+}
+
+/// Distance from `(px, py)` to the segment `a`–`b`.
+fn segment_distance(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (abx, aby) = (b.0 - a.0, b.1 - a.1);
+    let len2 = abx * abx + aby * aby;
+    let t = if len2 > 0.0 { (((px - a.0) * abx + (py - a.1) * aby) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    (px - a.0 - abx * t).hypot(py - a.1 - aby * t)
+}
+
+/// OKay DE brand mark: a disc with a soft accent gradient, a glassy top sheen and a white
+/// "OK" check mark. Fully vector (per-pixel SDF), crisp from 14 px menu-bar size up to About-pane size.
+pub fn draw_okay_logo(canvas: &mut Canvas, cx: f32, cy: f32, radius: f32, accent: [u8; 3]) {
+    let r = radius.max(5.0);
+    let mix = |c: [u8; 3], to: [f32; 3], t: f32| -> [f32; 3] {
+        [
+            c[0] as f32 + (to[0] - c[0] as f32) * t,
+            c[1] as f32 + (to[1] - c[1] as f32) * t,
+            c[2] as f32 + (to[2] - c[2] as f32) * t,
+        ]
+    };
+    let top = mix(accent, [255.0, 255.0, 255.0], 0.30);
+    let bottom = mix(accent, [26.0, 30.0, 72.0], 0.42);
+    let check = [
+        (cx - 0.40 * r, cy + 0.02 * r),
+        (cx - 0.11 * r, cy + 0.31 * r),
+        (cx + 0.43 * r, cy - 0.29 * r),
+    ];
+    let check_half = (0.085 * r).max(0.9);
+
+    let x0 = (cx - r - 1.0).floor() as i32;
+    let x1 = (cx + r + 1.0).ceil() as i32;
+    let y0 = (cy - r - 1.0).floor() as i32;
+    let y1 = (cy + r + 1.0).ceil() as i32;
+    for py in y0..=y1 {
+        let fy = py as f32 + 0.5;
+        for px in x0..=x1 {
+            let fx = px as f32 + 0.5;
+            let d = (fx - cx).hypot(fy - cy) - r;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let t = ((fy - (cy - r)) / (2.0 * r)).clamp(0.0, 1.0);
+            let mut col = [
+                top[0] + (bottom[0] - top[0]) * t,
+                top[1] + (bottom[1] - top[1]) * t,
+                top[2] + (bottom[2] - top[2]) * t,
+            ];
+            // Glassy elliptical sheen over the upper half.
+            let gx = (fx - cx) / (r * 0.78);
+            let gy = (fy - (cy - r * 0.46)) / (r * 0.50);
+            let sheen = ((1.0 - (gx * gx + gy * gy)) * 2.5).clamp(0.0, 1.0) * 0.22;
+            // Hairline inner rim keeps the disc defined on light and dark bars alike.
+            let rim = (1.0 - (d + 0.9).abs()).clamp(0.0, 1.0) * 0.18;
+            let light = (sheen + rim).min(1.0);
+            for ch in &mut col {
+                *ch += (255.0 - *ch) * light;
+            }
+            let dc = segment_distance(fx, fy, check[0], check[1])
+                .min(segment_distance(fx, fy, check[1], check[2]))
+                - check_half;
+            let mark = (0.5 - dc).clamp(0.0, 1.0) * 0.97;
+            for ch in &mut col {
+                *ch += (255.0 - *ch) * mark;
+            }
+            blend_aa_px(canvas, px, py, cov, [col[0] as u8, col[1] as u8, col[2] as u8, 255]);
+        }
+    }
+}

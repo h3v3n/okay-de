@@ -1006,9 +1006,11 @@ fn handle_pointer_button<I: InputBackend>(state: &mut OkayState, event: I::Point
             if button == 0x110 {
                 state.pending_color_pick = Some(Point::from((pos.x.round() as i32, pos.y.round() as i32)));
                 state.overlays.color_picker_active = false;
+                state.color_pick_swallowed_button = Some(button);
                 return;
             } else if button == 0x111 {
                 state.overlays.color_picker_active = false;
+                state.color_pick_swallowed_button = Some(button);
                 return;
             }
         }
@@ -1183,6 +1185,10 @@ fn handle_pointer_button<I: InputBackend>(state: &mut OkayState, event: I::Point
             crate::overlays::start_desktop_rubberband(state, pos);
         }
     } else if btn_state == ButtonState::Released {
+        if state.color_pick_swallowed_button == Some(button) {
+            state.color_pick_swallowed_button = None;
+            return;
+        }
         if crate::settings::handle_settings_release(state) {
             return;
         }
@@ -1277,6 +1283,21 @@ fn handle_pointer_axis<I: InputBackend>(state: &mut OkayState, event: I::Pointer
                 }
             }
         }
+
+        // Scroll over the menu bar workspace indicator cycles desktops (one per wheel notch;
+        // touchpad deltas accumulate so a single swipe doesn't fly through all of them).
+        if let Some(wr) = state.panel.topbar_workspaces_rect {
+            if crate::panel::rect_contains(wr, px, py) {
+                state.panel.ws_scroll_accum += raw_v;
+                if state.panel.ws_scroll_accum.abs() >= 15.0 {
+                    let delta = if state.panel.ws_scroll_accum > 0.0 { 1 } else { -1 };
+                    state.panel.ws_scroll_accum = 0.0;
+                    execute_key_action(state, KeyAction::CycleWorkspaceDir(delta));
+                }
+                return;
+            }
+        }
+        state.panel.ws_scroll_accum = 0.0;
 
         if let Some(vr) = state.panel.topbar_volume_rect {
             if crate::panel::rect_contains(vr, px, py) {

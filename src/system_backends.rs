@@ -512,7 +512,7 @@ pub fn check_system_updates() -> String {
         };
     }
 
-    format!("Latest GitHub commit: {} (click Update DE)", remote_short)
+    format!("Latest GitHub commit: {} (click Update)", remote_short)
 }
 
 /// Returns the interactive terminal command to pull, build, and install OKay DE from GitHub.

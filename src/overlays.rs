@@ -93,6 +93,8 @@ pub struct OverlaysState {
     pub cc_bt_expanded: bool,
     pub cc_volume_track: Option<Rectangle<i32, Logical>>,
     pub cc_dragging_volume: bool,
+    pub cc_brightness_track: Option<Rectangle<i32, Logical>>,
+    pub cc_dragging_brightness: bool,
     pub clipboard_items: Vec<String>,
     pub alttab_visible_until: Option<Instant>,
     pub osd: Option<OsdState>,
@@ -190,8 +192,10 @@ impl Default for OverlaysState {
             cc_bt_expanded: false,
             cc_volume_track: None,
             cc_dragging_volume: false,
+            cc_brightness_track: None,
+            cc_dragging_brightness: false,
             clipboard_items: vec![
-                "Welcome to OKay DE (Super+V Clipboard)".to_string(),
+                "Welcome to OKay (Super+V opens the clipboard)".to_string(),
                 "~/.config/okay-de/config.toml".to_string(),
             ],
             alttab_visible_until: None,
@@ -677,6 +681,14 @@ pub fn handle_overlays_motion(state: &mut OkayState, pos: Point<f64, Logical>) -
             return true;
         }
     }
+    if state.overlays.cc_dragging_brightness {
+        if let Some(track) = state.overlays.cc_brightness_track {
+            let px = pos.x.round() as i32;
+            let pct = (((px - track.loc.x) * 100) / track.size.w.max(1)).clamp(0, 100);
+            state.panel.set_brightness(pct);
+            return true;
+        }
+    }
     if state.overlays.dragging_icon.is_some() {
         if let Some(anchor) = state.overlays.drag_anchor_pointer {
             state.overlays.drag_offset = Point::from((
@@ -744,6 +756,10 @@ pub fn handle_overlays_release(state: &mut OkayState) -> bool {
         state.overlays.cc_dragging_volume = false;
         return true;
     }
+    if state.overlays.cc_dragging_brightness {
+        state.overlays.cc_dragging_brightness = false;
+        return true;
+    }
     if let Some(idx) = state.overlays.dragging_icon.take() {
         let off = state.overlays.drag_offset;
         state.overlays.drag_anchor_pointer = None;
@@ -805,13 +821,92 @@ pub fn handle_overlays_release(state: &mut OkayState) -> bool {
     false
 }
 
+/// Moves `src` into the FreeDesktop home trash (`$XDG_DATA_HOME/Trash`), writing the matching
+/// `.trashinfo` so the item can be put back (e.g. from okay-files). Never overwrites an item
+/// already in the trash: name clashes get a numbered trash name.
+fn move_to_trash(src: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    use std::os::unix::ffi::OsStrExt;
+
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "HOME is not set"))?;
+    let files = data_home.join("Trash/files");
+    let info = data_home.join("Trash/info");
+    fs::create_dir_all(&files)?;
+    fs::create_dir_all(&info)?;
+
+    let name = src
+        .file_name()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid path"))?
+        .to_string_lossy()
+        .into_owned();
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name.as_str(), ""),
+    };
+
+    // Trash spec: `Path=` is URL-encoded, `DeletionDate=` is local time YYYY-MM-DDThh:mm:ss.
+    let mut encoded = String::new();
+    for &b in src.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    // SAFETY: `localtime_r` only writes into the provided, zero-initialised `tm`.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        let t = now as libc::time_t;
+        libc::localtime_r(&t, &mut tm);
+        tm
+    };
+    let body = format!(
+        "[Trash Info]\nPath={encoded}\nDeletionDate={:04}-{:02}-{:02}T{:02}:{:02}:{:02}\n",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    );
+
+    for n in 1..10_000u32 {
+        let trashed = if n == 1 { name.clone() } else { format!("{stem}.{n}{ext}") };
+        let info_path = info.join(format!("{trashed}.trashinfo"));
+        // Creating the .trashinfo first atomically reserves the trash name.
+        let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&info_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if fs::symlink_metadata(files.join(&trashed)).is_ok() {
+            drop(f);
+            let _ = fs::remove_file(&info_path);
+            continue;
+        }
+        f.write_all(body.as_bytes())?;
+        drop(f);
+        return fs::rename(src, files.join(&trashed)).inspect_err(|_| {
+            let _ = fs::remove_file(&info_path);
+        });
+    }
+    Err(Error::new(ErrorKind::AlreadyExists, "too many name clashes in Trash"))
+}
+
 fn launch_desktop_icon(state: &mut OkayState, icon: &DesktopIcon) {
     match &icon.action {
         DesktopIconAction::OpenHome => {
-            let _ = Command::new("xdg-open")
-                .arg(std::env::var("HOME").unwrap_or_else(|_| "/".to_string()))
-                .env("WAYLAND_DISPLAY", &state.socket_name)
-                .spawn();
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+            crate::panel::spawn_file_manager(
+                &state.panel.default_file_manager,
+                &state.socket_name,
+                Some(std::path::Path::new(&home)),
+            );
         }
         DesktopIconAction::OpenTerminal => {
             crate::panel::spawn_terminal(&state.socket_name);
@@ -830,6 +925,8 @@ fn launch_desktop_icon(state: &mut OkayState, icon: &DesktopIcon) {
                     .arg(cmd)
                     .env("WAYLAND_DISPLAY", &state.socket_name)
                     .spawn();
+            } else if p.is_dir() {
+                crate::panel::spawn_file_manager(&state.panel.default_file_manager, &state.socket_name, Some(p));
             } else {
                 let _ = Command::new("xdg-open")
                     .arg(p)
@@ -871,6 +968,14 @@ pub fn handle_overlays_click(state: &mut OkayState, pos: Point<f64, Logical>) ->
                 let pct = (((px - track.loc.x) * 100) / track.size.w.max(1)).clamp(0, 100);
                 state.panel.set_volume(pct);
                 state.overlays.cc_dragging_volume = true;
+                return true;
+            }
+        }
+        if let Some(track) = state.overlays.cc_brightness_track {
+            if rect_contains(track, px, py) {
+                let pct = (((px - track.loc.x) * 100) / track.size.w.max(1)).clamp(0, 100);
+                state.panel.set_brightness(pct);
+                state.overlays.cc_dragging_brightness = true;
                 return true;
             }
         }
@@ -1173,14 +1278,23 @@ pub fn handle_overlays_click(state: &mut OkayState, pos: Point<f64, Logical>) ->
                 state.overlays.icon_context_menu = None;
                 if let Some(icon) = state.overlays.desktop_icons.get(idx).cloned() {
                     let exec = match &icon.action {
-                        DesktopIconAction::OpenHome => "xdg-open ~".to_string(),
+                        DesktopIconAction::OpenHome => {
+                            crate::panel::file_manager_program(&state.panel.default_file_manager)
+                        }
                         DesktopIconAction::OpenTerminal => "foot".to_string(),
                         DesktopIconAction::OpenSettings => "okay-settings".to_string(),
                         DesktopIconAction::TakeScreenshot => "grim".to_string(),
                         DesktopIconAction::OpenPath(p) => icon
                             .exec_cmd
                             .clone()
-                            .unwrap_or_else(|| format!("xdg-open '{}'", p.display())),
+                            .unwrap_or_else(|| {
+                                if p.is_dir() {
+                                    let fm = crate::panel::file_manager_program(&state.panel.default_file_manager);
+                                    format!("{fm} '{}'", p.display())
+                                } else {
+                                    format!("xdg-open '{}'", p.display())
+                                }
+                            }),
                     };
                     if !state.panel.custom_pinned.iter().any(|p| p.name == icon.label) {
                         state.panel.custom_pinned.push(crate::panel::DesktopAppEntry {
@@ -1254,19 +1368,22 @@ pub fn handle_overlays_click(state: &mut OkayState, pos: Point<f64, Logical>) ->
                 if let Some(icon) = state.overlays.desktop_icons.get(idx).cloned() {
                     match &icon.action {
                         DesktopIconAction::OpenPath(p) => {
-                            let src = PathBuf::from(p);
-                            if let Ok(home) = std::env::var("HOME") {
-                                let trash_dir = PathBuf::from(home).join(".local/share/Trash/files");
-                                let _ = fs::create_dir_all(&trash_dir);
-                                if let Some(fname) = src.file_name() {
-                                    let _ = fs::rename(&src, trash_dir.join(fname));
+                            match move_to_trash(p) {
+                                Ok(()) => {
+                                    state.overlays.selected_icons.clear();
+                                    state.overlays.refresh_desktop_icons();
+                                    state
+                                        .overlays
+                                        .push_notification("Moved to Trash", format!("Removed '{}'", icon.label));
+                                }
+                                Err(e) => {
+                                    tracing::warn!(path = %p.display(), error = %e, "Failed to move desktop item to Trash");
+                                    state.overlays.push_notification(
+                                        "Couldn't Move to Trash",
+                                        format!("'{}': {e}", icon.label),
+                                    );
                                 }
                             }
-                            state.overlays.selected_icons.clear();
-                            state.overlays.refresh_desktop_icons();
-                            state
-                                .overlays
-                                .push_notification("Moved to Trash", format!("Removed '{}'", icon.label));
                         }
                         _ => {
                             state.overlays.push_notification(
@@ -1571,9 +1688,9 @@ pub fn render_top_overlays(
                 crate::icons::draw_app_icon(&mut canvas, cx + 16, cy + 16, 40, Some(&title), kind);
 
                 let ws_badge = if is_min {
-                    format!("WS {} • Min", ws)
+                    format!("Desktop {} · Minimized", ws)
                 } else {
-                    format!("WS {}", ws)
+                    format!("Desktop {}", ws)
                 };
                 let bw = canvas.measure_text_px(&ws_badge, 11.0) + 12;
                 canvas.fill_rounded_rect_aa(cx + 68, cy + 20, bw, 20, 6, [255, 255, 255, 20]);
@@ -1632,12 +1749,12 @@ pub fn render_top_overlays(
 
         // Label, optional shortcut hint, action, draw_separator_after
         let items: [(&str, &str, OverlayClick, bool); 6] = [
-            ("New Folder on Desktop", "", OverlayClick::ContextNewFolder, false),
-            ("Open Terminal Here", "Super+Ret", OverlayClick::ContextOpenTerminal, true),
+            ("New Folder", "", OverlayClick::ContextNewFolder, false),
+            ("Open in Terminal", "Super+Return", OverlayClick::ContextOpenTerminal, true),
             ("Reload Wallpaper", "", OverlayClick::ContextReloadWallpaper, false),
-            ("Toggle Desktop Icons", "", OverlayClick::ContextToggleIcons, true),
+            ("Show Desktop Icons", "", OverlayClick::ContextToggleIcons, true),
             ("Display Settings", "", OverlayClick::ContextDisplaySettings, false),
-            ("OKay Settings", "Super+I", OverlayClick::ContextOkaySettings, false),
+            ("System Settings…", "Super+I", OverlayClick::ContextOkaySettings, false),
         ];
 
         let mut iy = 12;
@@ -1973,9 +2090,9 @@ pub fn render_top_overlays(
                 canvas.draw_text_px(50, ry + 9, &short, 13.0, fg);
 
                 let tag = if *is_min {
-                    format!("WS {} • Min", ws)
+                    format!("Desktop {} · Minimized", ws)
                 } else {
-                    format!("WS {}", ws)
+                    format!("Desktop {}", ws)
                 };
                 let tw = canvas.measure_text_px(&tag, 11.0);
                 canvas.draw_text_px(sw - 22 - tw, ry + 10, &tag, 11.0, fg);
@@ -2461,7 +2578,14 @@ pub fn render_top_overlays(
         }
     }
 
-    // 6b. Compact macOS Control Center Popup (with expandable Wi-Fi & Bluetooth lists)
+    // 6b. macOS-style Control Center: modular tile grid.
+    //   ┌ Connectivity (Wi-Fi / Bluetooth / AdShield) ┐┌ Dark Mode (wide)        ┐
+    //   │                                             │├ Layout ┐┌ Minimize Effect ┐
+    //   └─────────────────────────────────────────────┘└────────┘└─────────────────┘
+    //   [ expanded Wi-Fi / Bluetooth list (optional, full width) ]
+    //   [ Display: brightness slider (full width)                ]
+    //   [ Sound: volume slider (full width)                      ]
+    //   [ System Settings…                                       ]
     if state.overlays.control_center_open {
         let wifi_expanded = state.overlays.cc_wifi_expanded;
         let bt_expanded = state.overlays.cc_bt_expanded;
@@ -2473,13 +2597,18 @@ pub fn render_top_overlays(
             0
         };
         let extra_h = if wifi_expanded || bt_expanded {
-            40 + list_rows * 32
+            40 + list_rows * 32 + 10
         } else {
             0
         };
 
-        let cc_w = 310;
-        let cc_h = 301 + extra_h;
+        const PAD: i32 = 12;
+        const GAP: i32 = 10;
+        const GRID_H: i32 = 148;
+        const SLIDER_H: i32 = 62;
+        const SETTINGS_ROW_H: i32 = 38;
+        let cc_w = 360;
+        let cc_h = PAD + GRID_H + GAP + extra_h + SLIDER_H + GAP + SLIDER_H + GAP + SETTINGS_ROW_H + PAD;
         let cc_x = (output_geo.size.w - cc_w - 12).max(8);
         let cc_y = if state.panel.dock_mode || state.panel.panel_top {
             state.panel.topbar_h() + 8
@@ -2488,22 +2617,35 @@ pub fn render_top_overlays(
         };
         let ptr_x = state.pointer_location.x.round() as i32;
         let ptr_y = state.pointer_location.y.round() as i32;
+        let to_global = |x: i32, y: i32, w: i32, h: i32| -> Rectangle<i32, Logical> {
+            Rectangle::new(
+                (output_geo.loc.x + cc_x + x, output_geo.loc.y + cc_y + y).into(),
+                (w, h).into(),
+            )
+        };
+        let accent_fill = [accent[0], accent[1], accent[2], 240];
+        let on_accent = contrast_fg(accent);
 
         let mut canvas = Canvas::new(cc_w, cc_h);
         canvas.fill_frosted_backdrop_panel(0, 0, cc_w, cc_h, 18);
 
-        // Connectivity & AdShield card (Wi-Fi, Bluetooth, AdShield, Layout)
-        canvas.fill_rounded_rect_aa(12, 12, cc_w - 24, 151, 12, pill_bg);
+        let col_w = (cc_w - PAD * 2 - GAP) / 2;
+        let left_x = PAD;
+        let right_x = PAD + col_w + GAP;
+        let grid_y = PAD;
+
+        // ---- Connectivity module (left) ----
+        canvas.fill_rounded_rect_aa(left_x, grid_y, col_w, GRID_H, 14, pill_bg);
         let wifi_on = !state.settings.wifi_status.to_lowercase().contains("off");
         let adshield_sub = if state.adshield.enabled {
-            format!("Active • {} blocked", state.adshield.blocked_count)
+            format!("{} blocked", state.adshield.blocked_count)
         } else {
-            "Disabled".to_string()
+            "Off".to_string()
         };
-        let toggles: [(&str, String, bool, OverlayClick, Option<(bool, OverlayClick)>); 4] = [
+        let conn_rows: [(&str, String, bool, OverlayClick, Option<(bool, OverlayClick)>); 3] = [
             (
                 "Wi-Fi",
-                if wifi_on { "Connected".to_string() } else { "Off".to_string() },
+                if wifi_on { "On".to_string() } else { "Off".to_string() },
                 wifi_on,
                 OverlayClick::ControlToggleWifi,
                 Some((wifi_expanded, OverlayClick::ControlExpandWifi)),
@@ -2522,207 +2664,242 @@ pub fn render_top_overlays(
                 OverlayClick::ControlToggleAdShield,
                 None,
             ),
-            (
-                "Layout",
-                state.workspaces.layout_mode.short_label().to_string(),
-                state.workspaces.tiling_enabled(),
-                OverlayClick::ControlToggleTiling,
-                None,
-            ),
         ];
-        for (i, (lbl, sub, active, act, expand_opt)) in toggles.into_iter().enumerate() {
-            let ry = 18 + i as i32 * 35;
-            let main_w = if expand_opt.is_some() { cc_w - 68 } else { cc_w - 32 };
-            let row_rect = Rectangle::new(
-                (output_geo.loc.x + cc_x + 16, output_geo.loc.y + cc_y + ry).into(),
-                (main_w, 32).into(),
-            );
+        let row_h = (GRID_H - 12) / 3;
+        for (i, (lbl, sub, active, act, expand_opt)) in conn_rows.into_iter().enumerate() {
+            let ry = grid_y + 6 + i as i32 * row_h;
+            let chev_w = if expand_opt.is_some() { 24 } else { 0 };
+            let main_w = col_w - 12 - chev_w;
+            let row_rect = to_global(left_x + 6, ry, main_w, row_h);
             if rect_contains(row_rect, ptr_x, ptr_y) {
-                canvas.fill_rounded_rect_aa(16, ry, main_w, 32, 8, pill_hov);
+                canvas.fill_rounded_rect_aa(left_x + 6, ry + 2, main_w, row_h - 4, 9, pill_hov);
             }
-            let pill_col = if active { [accent[0], accent[1], accent[2], 240] } else { pill_hov };
-            let pill_fg = if active { contrast_fg(accent) } else { fg_prim };
-            canvas.fill_circle_aa(34.0, (ry + 16) as f32, 12.0, pill_col);
+            let icx = (left_x + 22) as f32;
+            let icy = (ry + row_h / 2) as f32;
+            canvas.fill_circle_aa(icx, icy, 13.0, if active { accent_fill } else { pill_hov });
+            let ifg = if active { on_accent } else { fg_prim };
             match i {
-                0 => crate::icons::draw_wifi_glyph(&mut canvas, 34.0, (ry + 21) as f32, 0.9, pill_fg),
-                1 => crate::icons::draw_bluetooth_glyph(&mut canvas, 34.0, (ry + 16) as f32, 0.95, pill_fg),
-                2 => crate::icons::draw_shield_glyph(&mut canvas, 34.0, (ry + 16) as f32, active, 0.95, pill_fg),
-                _ => crate::icons::draw_tiling_glyph(&mut canvas, 34.0, (ry + 16) as f32, 0.95, pill_fg),
+                0 => crate::icons::draw_wifi_glyph(&mut canvas, icx, icy + 5.0, 0.9, ifg),
+                1 => crate::icons::draw_bluetooth_glyph(&mut canvas, icx, icy, 0.95, ifg),
+                _ => crate::icons::draw_shield_glyph(&mut canvas, icx, icy, active, 0.95, ifg),
             }
-            canvas.draw_text_px(54, ry + 3, lbl, 12.5, fg_prim);
-            canvas.draw_text_px(54, ry + 18, &sub, 10.5, fg_sec);
+            let text_x = left_x + 42;
+            let text_w = main_w - 42;
+            canvas.draw_text_bold_px(text_x, ry + row_h / 2 - 15, &canvas.ellipsize_bold(lbl, 12.5, text_w), 12.5, fg_prim);
+            canvas.draw_text_px(text_x, ry + row_h / 2 + 1, &canvas.ellipsize(&sub, 10.5, text_w), 10.5, fg_sec);
             state.overlays.hit_regions.push((row_rect, act));
 
             if let Some((is_exp, exp_act)) = expand_opt {
-                let exp_x = cc_w - 46;
-                let exp_rect = Rectangle::new(
-                    (output_geo.loc.x + cc_x + exp_x, output_geo.loc.y + cc_y + ry + 3).into(),
-                    (30, 26).into(),
-                );
-                let exp_bg = if is_exp {
-                    [accent[0], accent[1], accent[2], 78]
+                let ex = left_x + col_w - 6 - chev_w;
+                let exp_rect = to_global(ex, ry + (row_h - 26) / 2, chev_w, 26);
+                if is_exp {
+                    canvas.fill_rounded_rect_aa(ex, ry + (row_h - 26) / 2, chev_w, 26, 7, [accent[0], accent[1], accent[2], 78]);
                 } else if rect_contains(exp_rect, ptr_x, ptr_y) {
-                    pill_hov
+                    canvas.fill_rounded_rect_aa(ex, ry + (row_h - 26) / 2, chev_w, 26, 7, pill_hov);
+                }
+                let gx = (ex + chev_w / 2) as f32;
+                if is_exp {
+                    crate::icons::draw_thick_line(&mut canvas, gx - 4.0, icy - 2.0, gx, icy + 2.0, 0.9, fg_prim);
+                    crate::icons::draw_thick_line(&mut canvas, gx, icy + 2.0, gx + 4.0, icy - 2.0, 0.9, fg_prim);
                 } else {
-                    pill_bg
-                };
-                canvas.fill_rounded_rect_aa(exp_x, ry + 3, 30, 26, 7, exp_bg);
-                let glyph = if is_exp { "v" } else { ">" };
-                canvas.draw_text_px(exp_x + 11, ry + 8, glyph, 12.0, fg_prim);
+                    crate::icons::draw_thick_line(&mut canvas, gx - 2.0, icy - 4.0, gx + 2.0, icy, 0.9, fg_prim);
+                    crate::icons::draw_thick_line(&mut canvas, gx + 2.0, icy, gx - 2.0, icy + 4.0, 0.9, fg_prim);
+                }
                 state.overlays.hit_regions.push((exp_rect, exp_act));
             }
         }
 
-        // Expanded Wi-Fi Networks or Bluetooth Devices sub-panel
+        // ---- Right column: Dark Mode (wide), then Layout + Minimize Effect ----
+        let tile_h = (GRID_H - GAP) / 2;
+        let dark = !state.panel.light_mode;
+        let dm_rect = to_global(right_x, grid_y, col_w, tile_h);
+        let dm_bg = if rect_contains(dm_rect, ptr_x, ptr_y) { pill_hov } else { pill_bg };
+        canvas.fill_rounded_rect_aa(right_x, grid_y, col_w, tile_h, 14, dm_bg);
+        let dcx = (right_x + 26) as f32;
+        let dcy = (grid_y + tile_h / 2) as f32;
+        canvas.fill_circle_aa(dcx, dcy, 15.0, if dark { accent_fill } else { pill_hov });
+        if dark {
+            crate::icons::draw_moon_glyph(&mut canvas, dcx, dcy, 0.95, on_accent);
+        } else {
+            crate::icons::draw_sun_glyph(&mut canvas, dcx, dcy, 0.95, fg_prim);
+        }
+        canvas.draw_text_bold_px(right_x + 50, grid_y + tile_h / 2 - 15, "Dark Mode", 12.5, fg_prim);
+        canvas.draw_text_px(right_x + 50, grid_y + tile_h / 2 + 1, if dark { "On" } else { "Off" }, 10.5, fg_sec);
+        state.overlays.hit_regions.push((dm_rect, OverlayClick::ControlToggleLightMode));
+
+        let small_w = (col_w - GAP) / 2;
+        let small_y = grid_y + tile_h + GAP;
+        let layout = state.workspaces.active_layout();
+        let layout_lbl = match layout {
+            crate::state::LayoutMode::Floating => "Floating",
+            crate::state::LayoutMode::MasterStack => "Stack",
+            crate::state::LayoutMode::Dwindle => "Dwindle",
+        };
+        let fx_lbl = match state.animations.minimize_effect {
+            crate::animation::MinimizeEffect::MagicLamp => "Genie",
+            crate::animation::MinimizeEffect::ScaleGlide => "Scale",
+            crate::animation::MinimizeEffect::Off => "Off",
+        };
+        let small_tiles = [
+            ("Layout", layout_lbl, state.workspaces.tiling_enabled(), OverlayClick::ControlToggleTiling),
+            (
+                "Minimize",
+                fx_lbl,
+                state.animations.minimize_effect != crate::animation::MinimizeEffect::Off,
+                OverlayClick::ControlCycleMinimize,
+            ),
+        ];
+        for (ti, (title, sub, active, act)) in small_tiles.into_iter().enumerate() {
+            let tx = right_x + ti as i32 * (small_w + GAP);
+            let t_rect = to_global(tx, small_y, small_w, tile_h);
+            let bg = if rect_contains(t_rect, ptr_x, ptr_y) { pill_hov } else { pill_bg };
+            canvas.fill_rounded_rect_aa(tx, small_y, small_w, tile_h, 14, bg);
+            let gcx = (tx + small_w / 2) as f32;
+            let gcy = (small_y + 20) as f32;
+            canvas.fill_circle_aa(gcx, gcy, 12.0, if active { accent_fill } else { pill_hov });
+            let gfg = if active { on_accent } else { fg_prim };
+            if ti == 0 {
+                crate::icons::draw_tiling_glyph(&mut canvas, gcx, gcy, 0.85, gfg);
+            } else {
+                crate::icons::draw_sparkle_glyph(&mut canvas, gcx, gcy, 0.9, gfg);
+            }
+            let tw = canvas.measure_text_bold_px(title, 11.0);
+            canvas.draw_text_bold_px(tx + (small_w - tw) / 2, small_y + 37, title, 11.0, fg_prim);
+            let sw = canvas.measure_text_px(sub, 10.0);
+            canvas.draw_text_px(tx + (small_w - sw) / 2, small_y + 51, sub, 10.0, fg_sec);
+            state.overlays.hit_regions.push((t_rect, act));
+        }
+
+        // ---- Expanded Wi-Fi networks / Bluetooth devices (full width) ----
+        let mut y = grid_y + GRID_H + GAP;
         if wifi_expanded || bt_expanded {
-            let sub_y = 171;
-            let sub_h = extra_h - 8;
-            canvas.fill_rounded_rect_aa(12, sub_y, cc_w - 24, sub_h, 12, pill_bg);
+            let sub_y = y;
+            let sub_h = extra_h - GAP;
+            let list_w = cc_w - PAD * 2;
+            canvas.fill_rounded_rect_aa(PAD, sub_y, list_w, sub_h, 14, pill_bg);
             let header_txt = if wifi_expanded {
                 &state.settings.wifi_status
             } else {
                 &state.settings.bt_status
             };
-            let short_hdr: String = header_txt.chars().take(34).collect();
-            canvas.draw_text_px(22, sub_y + 8, &short_hdr, 11.5, [accent[0], accent[1], accent[2], 245]);
+            let short_hdr = canvas.ellipsize(header_txt, 11.5, list_w - 24);
+            canvas.draw_text_px(PAD + 12, sub_y + 9, &short_hdr, 11.5, [accent[0], accent[1], accent[2], 245]);
 
-            if wifi_expanded {
-                if state.settings.wifi_networks.is_empty() {
-                    canvas.draw_text_px(22, sub_y + 34, "Scanning Wi-Fi networks...", 11.5, fg_sec);
-                } else {
-                    for (idx, net) in state.settings.wifi_networks.iter().take(5).enumerate() {
-                        let iy = sub_y + 28 + idx as i32 * 32;
-                        let item_rect = Rectangle::new(
-                            (output_geo.loc.x + cc_x + 18, output_geo.loc.y + cc_y + iy).into(),
-                            (cc_w - 36, 28).into(),
-                        );
-                        let hovered = rect_contains(item_rect, ptr_x, ptr_y);
-                        let row_bg = if net.in_use {
-                            [accent[0], accent[1], accent[2], 54]
-                        } else if hovered {
-                            pill_hov
-                        } else {
-                            pill_bg
-                        };
-                        canvas.fill_rounded_rect_aa(18, iy, cc_w - 36, 28, 7, row_bg);
-                        let short_ssid: String = net.ssid.chars().take(20).collect();
-                        canvas.draw_text_px(26, iy + 7, &short_ssid, 12.0, fg_prim);
-                        let sig = if net.in_use {
-                            format!("{}% *", net.signal)
-                        } else {
-                            format!("{}%", net.signal)
-                        };
-                        let sw = canvas.measure_text_px(&sig, 11.0);
-                        canvas.draw_text_px(cc_w - 26 - sw, iy + 8, &sig, 11.0, fg_sec);
-                        state.overlays.hit_regions.push((item_rect, OverlayClick::ControlConnectWifi(idx)));
-                    }
-                }
-            } else if state.settings.bt_devices.is_empty() {
-                canvas.draw_text_px(22, sub_y + 34, "No paired Bluetooth devices", 11.5, fg_sec);
+            let rows: Vec<(String, String, bool, OverlayClick)> = if wifi_expanded {
+                state
+                    .settings
+                    .wifi_networks
+                    .iter()
+                    .take(5)
+                    .enumerate()
+                    .map(|(idx, net)| {
+                        let sig = if net.in_use { format!("{}% · Connected", net.signal) } else { format!("{}%", net.signal) };
+                        (net.ssid.clone(), sig, net.in_use, OverlayClick::ControlConnectWifi(idx))
+                    })
+                    .collect()
             } else {
-                for (idx, dev) in state.settings.bt_devices.iter().take(5).enumerate() {
-                    let iy = sub_y + 28 + idx as i32 * 32;
-                    let item_rect = Rectangle::new(
-                        (output_geo.loc.x + cc_x + 18, output_geo.loc.y + cc_y + iy).into(),
-                        (cc_w - 36, 28).into(),
-                    );
-                    let hovered = rect_contains(item_rect, ptr_x, ptr_y);
-                    let row_bg = if dev.connected {
-                        [accent[0], accent[1], accent[2], 54]
-                    } else if hovered {
-                        pill_hov
-                    } else {
-                        pill_bg
-                    };
-                    canvas.fill_rounded_rect_aa(18, iy, cc_w - 36, 28, 7, row_bg);
-                    let short_name: String = dev.name.chars().take(20).collect();
-                    canvas.draw_text_px(26, iy + 7, &short_name, 12.0, fg_prim);
-                    let st = if dev.connected { "On" } else { "Pair" };
-                    let sw = canvas.measure_text_px(st, 11.0);
-                    canvas.draw_text_px(cc_w - 26 - sw, iy + 8, st, 11.0, fg_sec);
-                    state.overlays.hit_regions.push((item_rect, OverlayClick::ControlConnectBt(idx)));
-                }
+                state
+                    .settings
+                    .bt_devices
+                    .iter()
+                    .take(5)
+                    .enumerate()
+                    .map(|(idx, dev)| {
+                        let st = if dev.connected { "Connected" } else { "Connect" };
+                        (dev.name.clone(), st.to_string(), dev.connected, OverlayClick::ControlConnectBt(idx))
+                    })
+                    .collect()
+            };
+            if rows.is_empty() {
+                let msg = if wifi_expanded { "Scanning for networks…" } else { "No paired devices" };
+                canvas.draw_text_px(PAD + 12, sub_y + 36, msg, 11.5, fg_sec);
             }
+            for (idx, (name, status, on, act)) in rows.into_iter().enumerate() {
+                let iy = sub_y + 30 + idx as i32 * 32;
+                let item_rect = to_global(PAD + 6, iy, list_w - 12, 28);
+                let row_bg = if on {
+                    Some([accent[0], accent[1], accent[2], 54])
+                } else if rect_contains(item_rect, ptr_x, ptr_y) {
+                    Some(pill_hov)
+                } else {
+                    None
+                };
+                if let Some(bg) = row_bg {
+                    canvas.fill_rounded_rect_aa(PAD + 6, iy, list_w - 12, 28, 8, bg);
+                }
+                let sw = canvas.measure_text_px(&status, 11.0);
+                let name = canvas.ellipsize(&name, 12.0, list_w - 40 - sw);
+                canvas.draw_text_px(PAD + 16, iy + 7, &name, 12.0, fg_prim);
+                canvas.draw_text_px(PAD + list_w - 16 - sw, iy + 8, &status, 11.0, fg_sec);
+                state.overlays.hit_regions.push((item_rect, act));
+            }
+            y += extra_h;
         }
 
-        // Sound Volume Slider Card
-        let vol_y = 171 + extra_h;
-        canvas.fill_rounded_rect_aa(12, vol_y, cc_w - 24, 64, 12, pill_bg);
-        let vol_lbl = if state.panel.volume_muted {
-            "Sound  (Muted)".to_string()
-        } else {
-            format!("Sound  ({}%)", state.panel.volume_percent)
+        // ---- Full-width sliders: Display (brightness) and Sound (volume) ----
+        let slider_card = |canvas: &mut Canvas, y: i32, title: &str, value: &str| {
+            canvas.fill_rounded_rect_aa(PAD, y, cc_w - PAD * 2, SLIDER_H, 14, pill_bg);
+            canvas.draw_text_bold_px(PAD + 14, y + 10, title, 12.5, fg_prim);
+            let vw = canvas.measure_text_px(value, 11.0);
+            canvas.draw_text_px(cc_w - PAD - 14 - vw, y + 11, value, 11.0, fg_sec);
         };
-        canvas.draw_text_px(24, vol_y + 8, &vol_lbl, 12.0, fg_prim);
-        let track_x = 24;
-        let track_y = vol_y + 35;
-        let track_w = cc_w - 48;
-        canvas.fill_rounded_rect_aa(track_x, track_y, track_w, 10, 5, pill_hov);
-        let fill_w = ((track_w as f32 * state.panel.volume_percent as f32 / 100.0).round() as i32).max(10);
-        canvas.fill_rounded_rect_aa(track_x, track_y, fill_w, 10, 5, [accent[0], accent[1], accent[2], 235]);
-        let knob_x = (track_x + fill_w).clamp(track_x + 6, track_x + track_w - 6);
-        canvas.fill_circle_aa(knob_x as f32, (track_y + 5) as f32, 7.0, [248, 250, 255, 255]);
-        state.overlays.cc_volume_track = Some(Rectangle::new(
-            (output_geo.loc.x + cc_x + track_x, output_geo.loc.y + cc_y + track_y - 8).into(),
-            (track_w, 26).into(),
-        ));
+        // Track geometry shared by both sliders: thick macOS track with the glyph inside its left end.
+        let track_x = PAD + 14;
+        let track_w = cc_w - PAD * 2 - 28;
+        let track_h = 22;
+        let draw_track = |canvas: &mut Canvas, ty: i32, frac: f32| {
+            canvas.fill_rounded_rect_aa(track_x, ty, track_w, track_h, track_h / 2, pill_hov);
+            let fill_w = ((track_w as f32 * frac.clamp(0.0, 1.0)).round() as i32).max(track_h);
+            canvas.fill_rounded_rect_aa(track_x, ty, fill_w, track_h, track_h / 2, [248, 250, 255, 235]);
+        };
+        let glyph_on_track = [70, 74, 92, 255];
 
-        // Bottom quick actions: Minimize Effect + Light/Dark Mode + Open System Settings (cleanly below vol_y)
-        let bot_y = 245 + extra_h;
-        let min_lbl = match state.animations.minimize_effect {
-            crate::animation::MinimizeEffect::MagicLamp => "FX: Genie",
-            crate::animation::MinimizeEffect::ScaleGlide => "FX: Scale",
-            crate::animation::MinimizeEffect::Off => "FX: Off",
-        };
-        let fx_rect = Rectangle::new(
-            (output_geo.loc.x + cc_x + 12, output_geo.loc.y + cc_y + bot_y).into(),
-            (90, 42).into(),
-        );
-        let fx_bg = if rect_contains(fx_rect, ptr_x, ptr_y) {
-            pill_hov
-        } else {
-            pill_bg
-        };
-        canvas.fill_rounded_rect_aa(12, bot_y, 90, 42, 10, fx_bg);
-        let fx_w = canvas.measure_text_px(min_lbl, 11.5);
-        canvas.draw_text_px(12 + (90 - fx_w) / 2, bot_y + 14, min_lbl, 11.5, fg_prim);
-        state
-            .overlays
-            .hit_regions
-            .push((fx_rect, OverlayClick::ControlCycleMinimize));
+        slider_card(&mut canvas, y, "Display", &format!("{}%", state.panel.brightness_percent));
+        let b_ty = y + 30;
+        draw_track(&mut canvas, b_ty, state.panel.brightness_percent as f32 / 100.0);
+        crate::icons::draw_sun_glyph(&mut canvas, (track_x + 12) as f32, (b_ty + track_h / 2) as f32, 0.72, glyph_on_track);
+        state.overlays.cc_brightness_track = Some(to_global(track_x, b_ty - 6, track_w, track_h + 12));
+        y += SLIDER_H + GAP;
 
-        let theme_lbl = if state.panel.light_mode { "Light" } else { "Dark" };
-        let theme_rect = Rectangle::new(
-            (output_geo.loc.x + cc_x + 108, output_geo.loc.y + cc_y + bot_y).into(),
-            (92, 42).into(),
-        );
-        let theme_bg = if state.panel.light_mode {
-            [accent[0], accent[1], accent[2], 64]
-        } else if rect_contains(theme_rect, ptr_x, ptr_y) {
-            pill_hov
+        let vol_val = if state.panel.volume_muted {
+            "Muted".to_string()
         } else {
-            pill_bg
+            format!("{}%", state.panel.volume_percent)
         };
-        canvas.fill_rounded_rect_aa(108, bot_y, 92, 42, 10, theme_bg);
-        let th_w = canvas.measure_text_px(theme_lbl, 11.5);
-        canvas.draw_text_px(108 + (92 - th_w) / 2, bot_y + 14, theme_lbl, 11.5, fg_prim);
-        state
-            .overlays
-            .hit_regions
-            .push((theme_rect, OverlayClick::ControlToggleLightMode));
-
-        let set_rect = Rectangle::new(
-            (output_geo.loc.x + cc_x + 206, output_geo.loc.y + cc_y + bot_y).into(),
-            (92, 42).into(),
+        slider_card(&mut canvas, y, "Sound", &vol_val);
+        let v_ty = y + 30;
+        let vol_frac = if state.panel.volume_muted { 0.0 } else { state.panel.volume_percent as f32 / 100.0 };
+        draw_track(&mut canvas, v_ty, vol_frac);
+        crate::icons::draw_speaker_glyph(
+            &mut canvas,
+            (track_x + 6) as f32,
+            (v_ty + track_h / 2) as f32,
+            state.panel.volume_muted,
+            0.72,
+            glyph_on_track,
         );
-        let set_alpha = if rect_contains(set_rect, ptr_x, ptr_y) { 250 } else { 225 };
-        canvas.fill_rounded_rect_aa(206, bot_y, 92, 42, 10, [accent[0], accent[1], accent[2], set_alpha]);
-        let st_w = canvas.measure_text_px("Settings", 11.5);
-        canvas.draw_text_px(206 + (92 - st_w) / 2, bot_y + 14, "Settings", 11.5, contrast_fg(accent));
-        state
-            .overlays
-            .hit_regions
-            .push((set_rect, OverlayClick::ControlOpenSettings));
+        state.overlays.cc_volume_track = Some(to_global(track_x, v_ty - 6, track_w, track_h + 12));
+        y += SLIDER_H + GAP;
+
+        // ---- System Settings shortcut ----
+        let set_rect = to_global(PAD, y, cc_w - PAD * 2, SETTINGS_ROW_H);
+        let set_bg = if rect_contains(set_rect, ptr_x, ptr_y) { pill_hov } else { pill_bg };
+        canvas.fill_rounded_rect_aa(PAD, y, cc_w - PAD * 2, SETTINGS_ROW_H, 12, set_bg);
+        crate::icons::draw_gear_glyph(&mut canvas, (PAD + 22) as f32, (y + SETTINGS_ROW_H / 2) as f32, 0.9, fg_prim);
+        canvas.draw_text_px(PAD + 42, y + SETTINGS_ROW_H / 2 - 7, "System Settings…", 12.5, fg_prim);
+        let chx = (cc_w - PAD - 18) as f32;
+        let chy = (y + SETTINGS_ROW_H / 2) as f32;
+        crate::icons::draw_thick_line(&mut canvas, chx - 2.0, chy - 4.0, chx + 2.0, chy, 0.9, fg_sec);
+        crate::icons::draw_thick_line(&mut canvas, chx + 2.0, chy, chx - 2.0, chy + 4.0, 0.9, fg_sec);
+        state.overlays.hit_regions.push((set_rect, OverlayClick::ControlOpenSettings));
+
+        // Genie-open animation emerges from the menu bar Control Center icon.
+        let anchor_x = state
+            .panel
+            .topbar_cc_anchor_x
+            .map(|ax| ax - output_geo.loc.x - cc_x)
+            .unwrap_or(cc_w - 150)
+            .clamp(24, cc_w - 24);
 
         let anim_t = state.animations.control_center_open_anim;
         if state.animations.enabled && anim_t < 0.995 {
@@ -2731,7 +2908,7 @@ pub fn render_top_overlays(
                 cc_w,
                 cc_h,
                 Point::from((cc_x, cc_y)),
-                cc_w - 115,
+                anchor_x,
                 anim_t,
                 renderer,
                 scale,
@@ -2739,7 +2916,7 @@ pub fn render_top_overlays(
                 elements.push(elem);
                 let (bd_rect, bd_alpha) = crate::render::animated_topbar_backdrop_rect(
                     Rectangle::new((cc_x, cc_y).into(), (cc_w, cc_h).into()),
-                    cc_w - 115,
+                    anchor_x,
                     anim_t,
                 );
                 if let Some(sh) = crate::render::panel_backdrop_element(
@@ -2940,10 +3117,8 @@ pub fn render_desktop_icons(
         }
 
         if is_dragged {
-            // Soft diffused multi-layer blur shadow + subtle enlargement while dragging
-            canvas.fill_rounded_rect_aa(12, 10, 66, 60, 20, [0, 0, 0, 18]);
-            canvas.fill_rounded_rect_aa(15, 8, 60, 56, 17, [0, 0, 0, 26]);
-            canvas.fill_rounded_rect_aa(17, 6, 56, 54, 15, [0, 0, 0, 34]);
+            // Lifted icon: wider, softer layered shadow
+            draw_soft_icon_shadow(&mut canvas, 18, 2, 54, 4, 1.4);
             crate::icons::draw_app_icon(
                 &mut canvas,
                 18,
@@ -2953,10 +3128,7 @@ pub fn render_desktop_icons(
                 icon.kind,
             );
         } else {
-            // Soft diffused multi-ring blur shadow behind desktop icon (no harsh black square)
-            canvas.fill_rounded_rect_aa(15, 9, 60, 54, 18, [0, 0, 0, 10]);
-            canvas.fill_rounded_rect_aa(17, 8, 56, 52, 16, [0, 0, 0, 14]);
-            canvas.fill_rounded_rect_aa(19, 7, 52, 50, 14, [0, 0, 0, 18]);
+            draw_soft_icon_shadow(&mut canvas, 21, 5, 48, 2, 1.0);
             crate::icons::draw_app_icon(
                 &mut canvas,
                 21,
@@ -2967,7 +3139,7 @@ pub fn render_desktop_icons(
             );
         }
 
-        let short: String = icon.label.chars().take(11).collect();
+        let short = canvas.ellipsize(&icon.label, 11.5, iw - 10);
         let is_renaming = state
             .overlays
             .renaming_icon
@@ -2990,11 +3162,13 @@ pub fn render_desktop_icons(
         } else {
             let lw = canvas.measure_text_px(&short, 11.5);
             if is_selected {
-                let pill_w = (lw + 12).min(iw - 6);
-                let pill_x = ((iw - pill_w) / 2).max(3);
+                let pill_w = (lw + 12).min(iw - 4);
+                let pill_x = ((iw - pill_w) / 2).max(2);
                 canvas.fill_rounded_rect_aa(pill_x, 58, pill_w, 19, 6, [52, 120, 246, 225]);
+                canvas.draw_text_px(((iw - lw) / 2).max(5), 60, &short, 11.5, [255, 255, 255, 255]);
+            } else {
+                canvas.draw_text_shadowed(((iw - lw) / 2).max(5), 60, &short, 11.5, [246, 248, 255, 255]);
             }
-            canvas.draw_text_shadowed(((iw - lw) / 2).max(4), 60, &short, 11.5, [246, 248, 255, 255]);
         }
         let _ = is_renaming;
 
@@ -3023,9 +3197,7 @@ pub fn render_desktop_icons(
         canvas.fill_rounded_rect_aa(2, 0, iw - 4, ih - 2, 12, [accent[0], accent[1], accent[2], 44]);
         canvas.stroke_rounded_rect_aa(2, 0, iw - 4, ih - 2, 12, [accent[0], accent[1], accent[2], 210]);
 
-        canvas.fill_rounded_rect_aa(22, 9, 60, 54, 18, [0, 0, 0, 10]);
-        canvas.fill_rounded_rect_aa(24, 8, 56, 52, 16, [0, 0, 0, 14]);
-        canvas.fill_rounded_rect_aa(26, 7, 52, 50, 14, [0, 0, 0, 18]);
+        draw_soft_icon_shadow(&mut canvas, 28, 5, 48, 2, 1.0);
         crate::icons::draw_app_icon(
             &mut canvas,
             28,
@@ -3063,6 +3235,23 @@ pub fn render_desktop_icons(
     }
 
     elements
+}
+
+/// Soft, layered drop shadow for a desktop icon squircle at `(x, y, size)`: several expanding,
+/// increasingly transparent rounded layers offset downward approximate a Gaussian blur.
+fn draw_soft_icon_shadow(canvas: &mut Canvas, x: i32, y: i32, size: i32, lift: i32, strength: f32) {
+    let r = (size as f32 * 0.24).round() as i32;
+    for (grow, dy, a) in [(7, 4 + lift, 5.0f32), (5, 3 + lift, 8.0), (3, 2 + lift, 12.0), (1, 1 + lift / 2, 18.0)] {
+        let alpha = (a * strength).round().clamp(0.0, 255.0) as u8;
+        canvas.fill_rounded_rect_aa(
+            x - grow,
+            y - grow + dy,
+            size + grow * 2,
+            size + grow * 2,
+            r + grow,
+            [0, 0, 0, alpha],
+        );
+    }
 }
 
 fn upload_canvas(

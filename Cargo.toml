@@ -11,6 +11,10 @@ repository = "https://github.com/h3v3n/okay-de"
 name = "okay-de"
 path = "src/main.rs"
 
+[[bin]]
+name = "okay-files"
+path = "src/bin/okay-files/main.rs"
+
 [dependencies]
 calloop = { version = "0.14", features = ["executor"] }
 fontdue = "0.9"
@@ -30,6 +34,9 @@ smithay = { version = "0.7.0", default-features = false, features = [
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# okay-files: native Wayland client (xdg-shell window + ARGB wl_shm software rendering)
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop"] }
+xkbcommon = "0.8"
 
 [profile.release]
 opt-level = 3

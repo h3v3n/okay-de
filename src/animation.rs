@@ -41,9 +41,9 @@ pub enum MinimizeEffect {
 impl MinimizeEffect {
     pub fn label(self) -> &'static str {
         match self {
-            Self::MagicLamp => "Magic Lamp (Genie)",
-            Self::ScaleGlide => "Scale & Glide",
-            Self::Off => "Off (Instant)",
+            Self::MagicLamp => "Genie",
+            Self::ScaleGlide => "Scale",
+            Self::Off => "None",
         }
     }
 

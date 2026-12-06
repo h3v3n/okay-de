@@ -233,7 +233,9 @@ pub fn handle_response(state: &mut OkayState, resp: WorkerResponse) {
                 state.panel.ram_usage_pct = ram;
             }
             if let Some(br) = brightness_percent {
-                state.panel.brightness_percent = br.clamp(5, 100);
+                if !state.overlays.cc_dragging_brightness {
+                    state.panel.brightness_percent = br.clamp(5, 100);
+                }
             }
         }
         WorkerResponse::TopProcessesRefreshed(procs) => {
@@ -241,11 +243,11 @@ pub fn handle_response(state: &mut OkayState, resp: WorkerResponse) {
         }
         WorkerResponse::IconCacheRebuilt { ok } => {
             state.overlays.push_notification(
-                "Icon Cache & DE",
+                "Icon Cache",
                 if ok {
-                    "Rebuilt okay-icons cache & reloaded DE"
+                    "Rebuilt the icon cache and reloaded the desktop"
                 } else {
-                    "Reloaded DE (gtk-update-icon-cache not found)"
+                    "Reloaded the desktop (gtk-update-icon-cache not found)"
                 },
             );
         }

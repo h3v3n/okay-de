@@ -70,6 +70,8 @@ pub fn collect_output_elements(
     }
 
     // Advance 60+ FPS animations once per output frame
+    // Cheap string compare: applies wallpaper changes from Settings or a config hot-reload.
+    state.desktop.set_selection(&state.panel.wallpaper);
     state.panel.wallpaper_accent = state.desktop.dominant_accent();
     crate::panel::set_active_m3_palette(state.panel.material_palette());
     state.animations.tick(
@@ -295,6 +297,23 @@ pub fn collect_output_elements(
                     }
                 }
                 bg_elements.push(rounded_elem);
+                // Soft layered drop shadow beneath the window (skipped for edge-to-edge maximized windows)
+                if !is_maximized && open_ease > 0.6 {
+                    let shadow_rect = Rectangle::new(
+                        local_loc + win_geo.loc - Point::from((0, tb_h)),
+                        (full_w, full_h).into(),
+                    );
+                    let strength = if is_focused { 1.0 } else { 0.6 };
+                    if let Some(sh) = window_shadow_element(
+                        renderer,
+                        shadow_rect,
+                        corner_radius.max(4.0),
+                        strength,
+                        alpha,
+                    ) {
+                        bg_elements.push(sh);
+                    }
+                }
             } else {
                 // Fallback direct rendering
                 let win_elements: Vec<OkayRenderElements> =
@@ -1022,6 +1041,97 @@ void main() {
             Uniform::new("u_radius", radius),
             Uniform::new("u_pad", pad),
             Uniform::new("u_border_alpha", border_alpha),
+        ],
+        Kind::Unspecified,
+    )))
+}
+
+/// Renders a soft, three-layer macOS-style window shadow (tight contact + key + wide ambient),
+/// offset slightly downward. Interior pixels are discarded so translucent windows never darken.
+pub fn window_shadow_element(
+    renderer: &mut GlesRenderer,
+    area: Rectangle<i32, Logical>,
+    radius: f32,
+    strength: f32,
+    alpha: f32,
+) -> Option<OkayRenderElements> {
+    if area.size.w <= 0 || area.size.h <= 0 || alpha <= 0.005 || strength <= 0.0 {
+        return None;
+    }
+
+    const WINDOW_SHADOW_FRAG: &str = r#"
+precision mediump float;
+varying vec2 v_coords;
+uniform vec2 size;
+uniform float alpha;
+uniform float u_radius;
+uniform float u_pad;
+uniform float u_strength;
+
+float sdRoundedBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+float shadowLayer(vec2 p, vec2 b, float r, float dy, float blur, float opacity) {
+    float d = sdRoundedBox(p - vec2(0.0, dy), b, r);
+    float t = clamp(d / blur, 0.0, 1.0);
+    // Gaussian-like falloff
+    return opacity * (1.0 - smoothstep(0.0, 1.0, t)) * (d < 0.0 ? 1.0 : exp(-t * 2.2));
+}
+
+void main() {
+    vec2 px = v_coords * size;
+    vec2 half_size = size * 0.5;
+    vec2 b = max(half_size - vec2(u_pad), vec2(1.0));
+    vec2 p = px - half_size;
+    if (sdRoundedBox(p, b, u_radius) < -0.5) {
+        discard;
+    }
+    float a = shadowLayer(p, b, u_radius, 1.0, 2.5, 0.20)
+            + shadowLayer(p, b, u_radius, 6.0, 14.0, 0.15)
+            + shadowLayer(p, b, u_radius, 16.0, 36.0, 0.11);
+    a = clamp(a * u_strength * alpha, 0.0, 1.0);
+    gl_FragColor = vec4(0.0, 0.0, 0.0, a);
+}
+"#;
+
+    thread_local! {
+        static WINDOW_SHADOW_SHADER: RefCell<Option<GlesPixelProgram>> = const { RefCell::new(None) };
+    }
+
+    let program = WINDOW_SHADOW_SHADER.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if borrow.is_none() {
+            if let Ok(prog) = renderer.compile_custom_pixel_shader(
+                WINDOW_SHADOW_FRAG,
+                &[
+                    UniformName::new("u_radius", UniformType::_1f),
+                    UniformName::new("u_pad", UniformType::_1f),
+                    UniformName::new("u_strength", UniformType::_1f),
+                ],
+            ) {
+                *borrow = Some(prog);
+            }
+        }
+        borrow.clone()
+    })?;
+
+    let pad = 52;
+    let padded_area = Rectangle::new(
+        area.loc - Point::from((pad, pad)),
+        (area.size.w + pad * 2, area.size.h + pad * 2).into(),
+    );
+
+    Some(OkayRenderElements::Shader(PixelShaderElement::new(
+        program,
+        padded_area,
+        None,
+        alpha,
+        vec![
+            Uniform::new("u_radius", radius),
+            Uniform::new("u_pad", pad as f32),
+            Uniform::new("u_strength", strength),
         ],
         Kind::Unspecified,
     )))
