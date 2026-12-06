@@ -1137,7 +1137,7 @@ void main() {
     )))
 }
 
-/// Renders a soft Material 3 Expressive SDF drop shadow around a floating panel `area`
+/// Renders a soft SDF drop shadow around a floating panel `area`
 /// (discards interior pixels so translucent panels never show dark shadow artifacts).
 pub fn sdf_panel_shadow_element(
     renderer: &mut GlesRenderer,
@@ -1220,7 +1220,7 @@ void main() {
 /// Emits the appropriate backdrop element for a UI panel based on the active `AppearanceMode`:
 /// - `GlassBlur`: Dual-Kawase blurred backdrop clipped with an SDF rounded-rect mask, anti-banding
 ///   noise grain, and subtle 1px bright edge.
-/// - `Material3Expressive`: soft analytical SDF drop shadow around floating panels.
+/// - `Solid` (Reduce Transparency): soft analytical SDF drop shadow around floating panels.
 #[allow(clippy::too_many_arguments)]
 pub fn panel_backdrop_element(
     state: &OkayState,
@@ -1253,7 +1253,7 @@ pub fn panel_backdrop_element(
                 alpha,
             )
         }
-        crate::panel::AppearanceMode::Material3Expressive => {
+        crate::panel::AppearanceMode::Solid => {
             if radius <= 0.0 {
                 None
             } else {

@@ -182,6 +182,8 @@ pub enum SideGlyph {
     Removable,
     Trash,
     TrashFull,
+    /// A user-pinned folder in Favorites.
+    Folder,
 }
 
 /// 1.5px-stroke outline glyph drawn inside a `size`×`size` box.
@@ -222,6 +224,22 @@ pub fn side_glyph(c: &mut Canvas, x: f32, y: f32, size: f32, g: SideGlyph, col: 
                 sw,
                 col,
             );
+        }
+        SideGlyph::Folder => {
+            c.polyline(
+                &[
+                    p(1.8, 12.6),
+                    p(1.8, 3.4),
+                    p(6.2, 3.4),
+                    p(7.8, 5.2),
+                    p(14.2, 5.2),
+                    p(14.2, 12.6),
+                    p(1.8, 12.6),
+                ],
+                sw,
+                col,
+            );
+            c.line(p(1.8, 7.4).0, p(1.8, 7.4).1, p(14.2, 7.4).0, p(14.2, 7.4).1, sw, col);
         }
         SideGlyph::Documents => {
             c.polyline(
@@ -422,6 +440,13 @@ pub fn list_glyph(c: &mut Canvas, cx: f32, cy: f32, col: Rgba) {
         c.fill_circle(cx - 5.6, y, 1.2, col);
         c.line(cx - 2.6, y, cx + 6.4, y, 1.5, col);
     }
+}
+
+/// Finder's "Show Preview / Get Info" toolbar glyph: an `i` in a circle.
+pub fn info_glyph(c: &mut Canvas, cx: f32, cy: f32, col: Rgba) {
+    c.stroke_circle(cx, cy, 7.0, 1.5, col);
+    c.fill_circle(cx, cy - 3.3, 1.1, col);
+    c.line(cx, cy - 0.9, cx, cy + 3.9, 1.6, col);
 }
 
 pub fn magnifier(c: &mut Canvas, cx: f32, cy: f32, col: Rgba) {

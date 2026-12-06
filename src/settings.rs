@@ -27,7 +27,7 @@ use crate::{
 };
 
 pub const SETTINGS_WIDTH: i32 = 740;
-pub const SETTINGS_HEIGHT: i32 = 640;
+pub const SETTINGS_HEIGHT: i32 = 676;
 const HEADER_HEIGHT: i32 = 38;
 const SIDEBAR_WIDTH: i32 = 185;
 /// Width of grouped content cards in the right pane.
@@ -147,7 +147,7 @@ enum SettingsAction {
     ToggleDesktopIcons,
     SelectAccent(usize),
     ToggleDynamicAccent,
-    ToggleM3Expressive,
+    ToggleDockApplications,
     SetAppearanceMode(crate::panel::AppearanceMode),
     SetMinimizeEffect(crate::animation::MinimizeEffect),
     SetLightMode(bool),
@@ -514,25 +514,17 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
                 state.theme.active_border_color = state.panel.accent_f32();
                 save_all_prefs(state);
             }
-            SettingsAction::ToggleM3Expressive => {
-                let next = match state.panel.appearance_mode {
-                    crate::panel::AppearanceMode::Material3Expressive => {
-                        crate::panel::AppearanceMode::GlassBlur
-                    }
-                    crate::panel::AppearanceMode::GlassBlur => {
-                        crate::panel::AppearanceMode::Material3Expressive
-                    }
-                };
-                state.panel.appearance_mode = next;
-                state.panel.m3_expressive =
-                    next == crate::panel::AppearanceMode::Material3Expressive;
-                state.blur_dirty = true;
+            SettingsAction::ToggleDockApplications => {
+                let item = crate::panel::LauncherItem::Applications;
+                if state.panel.hidden_builtins.contains(&item) {
+                    state.panel.hidden_builtins.retain(|h| *h != item);
+                } else {
+                    state.panel.hidden_builtins.push(item);
+                }
                 save_all_prefs(state);
             }
             SettingsAction::SetAppearanceMode(mode) => {
                 state.panel.appearance_mode = mode;
-                state.panel.m3_expressive =
-                    mode == crate::panel::AppearanceMode::Material3Expressive;
                 state.blur_dirty = true;
                 save_all_prefs(state);
             }
@@ -1193,23 +1185,17 @@ pub fn render_settings_elements(
             card_separator(&mut canvas, content_x, cy + ROW_H, CARD_W);
             cy += ROW_H;
 
-            row_label(&mut canvas, content_x, cy, "Style");
-            let is_glass = state.panel.appearance_mode == crate::panel::AppearanceMode::GlassBlur;
-            let segs = segmented_control(
-                &mut canvas,
-                right,
-                cy,
-                96,
-                &["Material 3", "Glass"],
-                if is_glass { 1 } else { 0 },
-                pointer_local(pointer_x, pointer_y, wx, wy),
-            );
-            for (seg, mode) in segs.into_iter().zip([
-                crate::panel::AppearanceMode::Material3Expressive,
-                crate::panel::AppearanceMode::GlassBlur,
-            ]) {
-                state.settings.hit_regions.push((to_global(seg, wx, wy), SettingsAction::SetAppearanceMode(mode)));
-            }
+            // Single macOS look; "Reduce Transparency" swaps the blurred glass for opaque surfaces.
+            row_label(&mut canvas, content_x, cy, "Reduce Transparency");
+            let solid = state.panel.appearance_mode == crate::panel::AppearanceMode::Solid;
+            toggle_right(&mut canvas, "Reduce Transparency", right, cy, solid, accent);
+            let next_mode = if solid {
+                crate::panel::AppearanceMode::GlassBlur
+            } else {
+                crate::panel::AppearanceMode::Solid
+            };
+            let hit = Rectangle::new((wx + content_x, wy + cy).into(), (CARD_W, ROW_H).into());
+            state.settings.hit_regions.push((hit, SettingsAction::SetAppearanceMode(next_mode)));
             card_separator(&mut canvas, content_x, cy + ROW_H, CARD_W);
             cy += ROW_H;
 
@@ -1277,7 +1263,7 @@ pub fn render_settings_elements(
             // ---------------- Desktop & Dock ----------------
             section_label(&mut canvas, content_x, cy, "Desktop & Dock");
             cy += 18;
-            card_bg(&mut canvas, content_x, cy, CARD_W, ROW_H * 5);
+            card_bg(&mut canvas, content_x, cy, CARD_W, ROW_H * 6);
 
             let tb_h = state.panel.topbar_h();
             let tb_norm = ((tb_h - 24) as f64 / 24.0).clamp(0.0, 1.0);
@@ -1315,6 +1301,11 @@ pub fn render_settings_elements(
 
             let toggles = [
                 ("Automatically Hide the Dock", state.panel.dock_autohide, SettingsAction::ToggleDockAutohide),
+                (
+                    "Show Applications Icon in Dock",
+                    !state.panel.hidden_builtins.contains(&crate::panel::LauncherItem::Applications),
+                    SettingsAction::ToggleDockApplications,
+                ),
                 ("Show Desktop Icons", state.overlays.show_desktop_icons, SettingsAction::ToggleDesktopIcons),
                 ("Show Desktops in Menu Bar", state.panel.show_workspaces, SettingsAction::ToggleShowWorkspaces),
             ];

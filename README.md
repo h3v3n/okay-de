@@ -65,7 +65,7 @@ topbar **Files** menu. Previous implicit defaults (`thunar`, `dolphin`) are migr
 | `Enter` / double-click | Open folder, or open file with `xdg-open` |
 | `Backspace`, `Alt + ←/→/↑` | Back, forward, enclosing folder |
 | `Ctrl + H` | Show / hide hidden files |
-| `Ctrl + F` | Search the current folder |
+| `Ctrl + F` | Search (scope bar: this folder / including subfolders) |
 | `Ctrl + L`, `/`, `~` | Go to folder |
 | `Ctrl + 1` / `Ctrl + 2` | Icon / list view |
 | `Ctrl + C` / `X` / `V` | Copy / cut / paste (shared between okay-files windows; paths also go to `wl-copy`) |
@@ -73,9 +73,16 @@ topbar **Files** menu. Previous implicit defaults (`thunar`, `dolphin`) are migr
 | `F2` | Rename |
 | `Delete` / `Shift + Delete` | Move to Trash (FreeDesktop spec) / delete permanently |
 | `Ctrl + N`, middle-click | New window |
+| `Ctrl + I` / `Space` | Show / hide the Info panel (preview, exact size, permissions, MIME type, dates) |
+| Drag items | Move onto a folder, sidebar place or breadcrumb (`Ctrl` copies, the Trash trashes) |
 
 Its view preferences live in `~/.config/okay-de/okay-files.toml`; colours follow `light_mode` and `accent_preset`
 from `config.toml`.
+
+- **Live updates:** the shown folder, the Trash and mount roots are watched with inotify (polling is only a fallback).
+- **Thumbnails:** PNG, JPEG (EXIF-rotated) and WebP previews are generated in the background and shared through the
+  FreeDesktop cache (`~/.cache/thumbnails/large`).
+- **Sidebar:** *Add to Sidebar* in a folder's context menu pins it under Favorites (`pinned = "/path"` entries).
 
 ## Configuration & Autostart
 

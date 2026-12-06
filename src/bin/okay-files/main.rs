@@ -8,6 +8,8 @@ mod app;
 mod canvas;
 mod fsops;
 mod icons;
+mod thumbs;
+mod watch;
 
 use std::time::Duration;
 
@@ -19,8 +21,9 @@ use smithay_client_toolkit::{
     reexports::{
         calloop::{
             channel::{self, Event as ChannelEvent},
+            generic::Generic,
             timer::{TimeoutAction, Timer},
-            EventLoop, LoopHandle, RegistrationToken,
+            EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken,
         },
         calloop_wayland_source::WaylandSource,
         client::{
@@ -55,7 +58,12 @@ use app::{App, CursorKind, Mods, OpMsg};
 use canvas::{Canvas, Fonts};
 
 const APP_ID: &str = "okay-files";
+/// Fallback polling when inotify is unavailable.
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// With inotify, only mounts are polled (mount tables can't be watched with inotify).
+const MOUNT_POLL_INTERVAL: Duration = Duration::from_secs(4);
+/// Coalesces bursts of filesystem events (e.g. a large copy) into one refresh.
+const FS_DEBOUNCE: Duration = Duration::from_millis(90);
 
 struct Keyboard {
     context: xkb::Context,
@@ -94,6 +102,10 @@ struct FilesWindow {
     cursor_icon: Option<CursorIcon>,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
     kbd: Keyboard,
+
+    watcher: Option<watch::Watcher>,
+    fs_pending: watch::Changes,
+    fs_timer: Option<RegistrationToken>,
 }
 
 fn main() {
@@ -144,14 +156,50 @@ fn run(start: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         })
         .map_err(|e| format!("failed to insert ops channel: {e}"))?;
 
-    // Light polling keeps the view in sync with external changes (no inotify dependency).
+    // Live updates: inotify for the shown folder, the Trash and mount roots.
+    let watcher = match watch::Watcher::new() {
+        Ok(mut w) => {
+            for place in fsops::watched_places() {
+                w.watch_place(&place);
+            }
+            match w.poll_fd().map(|fd| {
+                loop_handle.insert_source(
+                    Generic::new(fd, Interest::READ, Mode::Level),
+                    |_, _, state: &mut FilesWindow| {
+                        state.on_fs_events();
+                        Ok(PostAction::Continue)
+                    },
+                )
+            }) {
+                Ok(Ok(_)) => Some(w),
+                Ok(Err(e)) => {
+                    eprintln!("okay-files: inotify source failed ({e}); polling instead");
+                    None
+                }
+                Err(e) => {
+                    eprintln!("okay-files: inotify fd failed ({e}); polling instead");
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("okay-files: inotify unavailable ({e}); polling instead");
+            None
+        }
+    };
+    let live = watcher.is_some();
+    let interval = if live { MOUNT_POLL_INTERVAL } else { POLL_INTERVAL };
     loop_handle
         .insert_source(
-            Timer::from_duration(POLL_INTERVAL),
-            |_, _, state: &mut FilesWindow| {
-                state.app.poll();
+            Timer::from_duration(interval),
+            move |_, _, state: &mut FilesWindow| {
+                if live {
+                    state.app.refresh_places();
+                } else {
+                    state.app.poll();
+                }
                 state.maybe_draw();
-                TimeoutAction::ToDuration(POLL_INTERVAL)
+                TimeoutAction::ToDuration(interval)
             },
         )
         .map_err(|e| format!("failed to insert poll timer: {e}"))?;
@@ -188,6 +236,9 @@ fn run(start: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             repeat_delay: 400,
             repeat: None,
         },
+        watcher,
+        fs_pending: watch::Changes::default(),
+        fs_timer: None,
     };
 
     while !files.app.exit {
@@ -213,9 +264,41 @@ impl FilesWindow {
         if self.app.exit {
             return;
         }
+        if let Some(w) = self.watcher.as_mut() {
+            w.follow(self.app.cwd());
+        }
+        self.app.flush_stale();
         self.sync_cursor();
         if self.app.dirty && self.configured && !self.frame_pending {
             self.draw();
+        }
+    }
+
+    /// Collects inotify events and schedules one debounced refresh.
+    fn on_fs_events(&mut self) {
+        let Some(w) = self.watcher.as_mut() else {
+            return;
+        };
+        let changes = w.drain();
+        self.fs_pending.dir |= changes.dir;
+        self.fs_pending.places |= changes.places;
+        if (self.fs_pending.dir || self.fs_pending.places) && self.fs_timer.is_none() {
+            let token = self.loop_handle.insert_source(
+                Timer::from_duration(FS_DEBOUNCE),
+                |_, _, state: &mut FilesWindow| {
+                    state.fs_timer = None;
+                    let pending = std::mem::take(&mut state.fs_pending);
+                    if pending.places {
+                        state.app.refresh_places();
+                    }
+                    if pending.dir {
+                        state.app.on_dir_changed();
+                    }
+                    state.maybe_draw();
+                    TimeoutAction::Drop
+                },
+            );
+            self.fs_timer = token.ok();
         }
     }
 
@@ -223,6 +306,8 @@ impl FilesWindow {
         let want = match self.app.cursor {
             CursorKind::Default => CursorIcon::Default,
             CursorKind::Text => CursorIcon::Text,
+            CursorKind::Grabbing => CursorIcon::Grabbing,
+            CursorKind::Copy => CursorIcon::Copy,
         };
         if self.cursor_icon != Some(want) {
             if let Some(p) = self.pointer.as_ref() {
@@ -317,7 +402,8 @@ impl FilesWindow {
         }
         self.window.commit();
         self.frame_pending = true;
-        self.app.dirty = false;
+        // Keep drawing on frame callbacks while a transition runs.
+        self.app.dirty = self.app.is_animating();
     }
 
     fn handle_key(&mut self, key: u32) {
@@ -654,6 +740,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for FilesWindow {
                 if let Some(st) = state.kbd.state.as_mut() {
                     st.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                 }
+                let mods = state.mods();
+                state.app.set_mods(mods);
+                state.maybe_draw();
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.kbd.repeat_rate = rate;

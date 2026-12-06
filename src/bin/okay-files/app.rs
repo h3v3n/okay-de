@@ -3,7 +3,10 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
@@ -12,6 +15,7 @@ use xkbcommon::xkb::keysyms as k;
 use crate::canvas::{Canvas, Rgba};
 use crate::fsops::{self, ClipMode, Entry, Mount};
 use crate::icons::{self, SideGlyph};
+use crate::thumbs::{Thumb, Thumbnailer};
 
 pub const SIDEBAR_W: f32 = 200.0;
 const TOOLBAR_H: f32 = 52.0;
@@ -26,6 +30,15 @@ const SIDE_ROW_H: f32 = 28.0;
 const MENU_ITEM_H: f32 = 24.0;
 const MENU_SEP_H: f32 = 9.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+/// Info (preview) panel on the right.
+const INFO_W: f32 = 264.0;
+const INFO_ANIM: Duration = Duration::from_millis(200);
+/// Search scope bar shown under the toolbar while searching.
+const SCOPE_H: f32 = 32.0;
+/// Pointer travel before a press on an item turns into a drag.
+const DRAG_THRESHOLD: f32 = 5.0;
+/// Recursive search stops after this many matches.
+const SEARCH_LIMIT: usize = 2000;
 
 pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
@@ -76,6 +89,10 @@ pub struct Mods {
 pub enum CursorKind {
     Default,
     Text,
+    /// Dragging items (move).
+    Grabbing,
+    /// Dragging items with Ctrl held (copy).
+    Copy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +139,16 @@ fn config_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| fsops::home_dir().join(".config"))
         .join("okay-de")
+}
+
+/// `~/Documents`-style display of a path inside the home folder.
+fn tilde(p: &Path) -> String {
+    let home = fsops::home_dir();
+    match p.strip_prefix(&home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.to_string_lossy()),
+        Err(_) => p.to_string_lossy().into_owned(),
+    }
 }
 
 fn read_kv(path: &Path) -> Vec<(String, String)> {
@@ -419,6 +446,9 @@ enum Hit {
     DialogButton(usize),
     DialogField,
     Blocker,
+    ToggleInfo,
+    /// Search scope: `false` = this folder, `true` = including subfolders.
+    Scope(bool),
 }
 
 struct Place {
@@ -426,6 +456,8 @@ struct Place {
     path: PathBuf,
     glyph: SideGlyph,
     favorite: bool,
+    /// User-pinned folder (removable from the sidebar).
+    pinned: bool,
     mount: Option<Mount>,
 }
 
@@ -449,6 +481,9 @@ enum Action {
     OpenPlace(usize),
     OpenPlaceNewWindow(usize),
     Eject(usize),
+    ToggleInfo,
+    Pin(PathBuf),
+    Unpin(PathBuf),
 }
 
 struct MenuItem {
@@ -519,6 +554,8 @@ pub enum Job {
         mode: ClipMode,
         sources: Vec<PathBuf>,
         dest: PathBuf,
+        /// Cut & paste clears the clipboard afterwards; drag & drop leaves it alone.
+        from_clipboard: bool,
     },
     Trash(Vec<PathBuf>),
     Delete(Vec<PathBuf>),
@@ -537,12 +574,50 @@ pub enum OpMsg {
         created: Vec<PathBuf>,
         clear_clipboard: bool,
     },
+    Thumb {
+        path: PathBuf,
+        mtime: i64,
+        thumb: Option<Arc<Thumb>>,
+    },
+    /// A batch of recursive search matches for search generation `gen`.
+    Found {
+        gen: u64,
+        entries: Vec<Entry>,
+        done: bool,
+    },
+    FolderSize {
+        path: PathBuf,
+        bytes: u64,
+        items: u64,
+    },
 }
 
 struct Band {
     start: (f32, f32),
     cur: (f32, f32),
     base: HashSet<PathBuf>,
+}
+
+/// Items being dragged with the mouse (internal drag & drop).
+struct Drag {
+    start: (f32, f32),
+    paths: Vec<PathBuf>,
+    active: bool,
+    /// Folder the items would land in if released now.
+    target: Option<PathBuf>,
+}
+
+/// Get Info details for the item shown in the Info panel.
+struct Info {
+    path: PathBuf,
+    mtime: i64,
+    ctime: i64,
+    entry: Option<Entry>,
+    is_dir: bool,
+    size: u64,
+    rows: Vec<(&'static str, String)>,
+    /// Folder size (bytes, items), filled in by a background walk.
+    folder: Option<(u64, u64)>,
 }
 
 // ============================================================================
@@ -599,6 +674,24 @@ pub struct App {
     ops_tx: Sender<OpMsg>,
     jobs_running: usize,
     progress: Option<(String, usize, usize)>,
+
+    thumbs: Thumbnailer,
+    pinned: Vec<PathBuf>,
+    /// Recursive search results (replace the folder listing while active).
+    found: Option<Vec<Entry>>,
+    search_subfolders: bool,
+    searching: bool,
+    search_gen: Arc<AtomicU64>,
+    info_open: bool,
+    /// Visible fraction of the Info panel (animated).
+    info_t: f32,
+    info_anim: Option<(f32, Instant)>,
+    info: Option<Info>,
+    size_gen: Arc<AtomicU64>,
+    drag: Option<Drag>,
+    mods: Mods,
+    /// The folder changed while an inline rename was in progress.
+    stale: bool,
 }
 
 impl App {
@@ -657,9 +750,23 @@ impl App {
             scroll_drag: None,
             typeahead: (String::new(), Instant::now()),
             focused: true,
+            thumbs: Thumbnailer::new(ops_tx.clone()),
             ops_tx,
             jobs_running: 0,
             progress: None,
+            pinned: Vec::new(),
+            found: None,
+            search_subfolders: false,
+            searching: false,
+            search_gen: Arc::new(AtomicU64::new(0)),
+            info_open: false,
+            info_t: 0.0,
+            info_anim: None,
+            info: None,
+            size_gen: Arc::new(AtomicU64::new(0)),
+            drag: None,
+            mods: Mods::default(),
+            stale: false,
         };
         app.load_prefs();
         app.mounts = fsops::list_mounts();
@@ -700,6 +807,17 @@ impl App {
                     }
                 }
                 "sort_ascending" => self.sort_asc = val != "false",
+                "search_subfolders" => self.search_subfolders = val == "true",
+                "info_panel" => {
+                    self.info_open = val == "true";
+                    self.info_t = if self.info_open { 1.0 } else { 0.0 };
+                }
+                "pinned" => {
+                    let p = PathBuf::from(val);
+                    if p.is_absolute() && !self.pinned.contains(&p) {
+                        self.pinned.push(p);
+                    }
+                }
                 _ => {}
             }
         }
@@ -712,13 +830,21 @@ impl App {
             SortKey::Size => "size",
             SortKey::Kind => "kind",
         };
-        let body = format!(
-            "# okay-files preferences\nview = \"{}\"\nshow_hidden = {}\nsort = \"{}\"\nsort_ascending = {}\n",
+        let mut body = format!(
+            "# okay-files preferences\nview = \"{}\"\nshow_hidden = {}\nsort = \"{}\"\nsort_ascending = {}\nsearch_subfolders = {}\ninfo_panel = {}\n",
             if self.view == ViewMode::List { "list" } else { "grid" },
             self.show_hidden,
             sort,
-            self.sort_asc
+            self.sort_asc,
+            self.search_subfolders,
+            self.info_open
         );
+        for p in self.pinned.iter().map(|p| p.to_string_lossy()) {
+            // `read_kv` keeps values verbatim, so only line breaks can't be stored.
+            if !p.contains('\n') {
+                body.push_str(&format!("pinned = \"{p}\"\n"));
+            }
+        }
         let path = Self::prefs_path();
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
@@ -737,6 +863,7 @@ impl App {
             path: home.clone(),
             glyph: SideGlyph::Home,
             favorite: true,
+            pinned: false,
             mount: None,
         }];
         let favorites = [
@@ -764,6 +891,19 @@ impl App {
                     path,
                     glyph,
                     favorite: true,
+                    pinned: false,
+                    mount: None,
+                });
+            }
+        }
+        for p in &self.pinned {
+            if p.is_dir() && !places.iter().any(|pl| pl.path == *p) {
+                places.push(Place {
+                    label: self.display_name(p),
+                    path: p.clone(),
+                    glyph: SideGlyph::Folder,
+                    favorite: true,
+                    pinned: true,
                     mount: None,
                 });
             }
@@ -778,6 +918,7 @@ impl App {
                     SideGlyph::Drive
                 },
                 favorite: false,
+                pinned: false,
                 mount: Some(m.clone()),
             });
         }
@@ -790,6 +931,7 @@ impl App {
                 SideGlyph::TrashFull
             },
             favorite: false,
+            pinned: false,
             mount: None,
         });
         self.places = places;
@@ -798,7 +940,7 @@ impl App {
     fn special_glyph(&self, path: &Path) -> Option<SideGlyph> {
         self.places
             .iter()
-            .find(|p| p.favorite && p.glyph != SideGlyph::Home && p.path == path)
+            .find(|p| p.favorite && !p.pinned && p.glyph != SideGlyph::Home && p.path == path)
             .map(|p| p.glyph)
     }
 
@@ -843,8 +985,9 @@ impl App {
         self.focus_idx = None;
         self.scroll = 0.0;
         self.rename = None;
-        self.search = TextField::default();
+        self.clear_search();
         self.search_focus = false;
+        self.thumbs.cancel_queued();
         self.reload();
         // Going up selects the folder we came from (Finder behaviour).
         if previous.parent() == Some(self.cwd.as_path()) {
@@ -882,8 +1025,17 @@ impl App {
     fn focused_path(&self) -> Option<PathBuf> {
         self.focus_idx
             .and_then(|vi| self.visible.get(vi))
-            .and_then(|&i| self.entries.get(i))
+            .and_then(|&i| self.items().get(i))
             .map(|e| e.path.clone())
+    }
+
+    /// Entries `visible` indexes into: recursive search results or the folder listing.
+    fn items(&self) -> &[Entry] {
+        self.found.as_deref().unwrap_or(&self.entries)
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
     }
 
     fn reload(&mut self) {
@@ -909,8 +1061,13 @@ impl App {
                 });
             }
         }
+        if let Some(found) = self.found.as_mut() {
+            found.retain(|e| fs::symlink_metadata(&e.path).is_ok());
+        }
+        self.stale = false;
         self.free = fsops::free_space(&self.cwd);
-        let existing: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
+        let items = self.found.as_deref().unwrap_or(&self.entries);
+        let existing: HashSet<&PathBuf> = items.iter().map(|e| &e.path).collect();
         self.selected.retain(|p| existing.contains(p));
         self.rebuild_view();
         self.focus_idx = focus_path.and_then(|p| self.index_of(&p));
@@ -920,7 +1077,7 @@ impl App {
     fn rebuild_view(&mut self) {
         let focus_path = self.focused_path();
         let needle = self.search.text.to_lowercase();
-        let entries = &self.entries;
+        let entries = self.found.as_deref().unwrap_or(&self.entries);
         let mut vis: Vec<usize> = (0..entries.len())
             .filter(|&i| {
                 let e = &entries[i];
@@ -956,14 +1113,41 @@ impl App {
     fn index_of(&self, path: &Path) -> Option<usize> {
         self.visible
             .iter()
-            .position(|&i| self.entries[i].path == path)
+            .position(|&i| self.items()[i].path == path)
     }
 
-    /// Periodic refresh: directory contents, mounts and trash state.
+    /// Fallback refresh when inotify is unavailable: directory contents, mounts, trash.
     pub fn poll(&mut self) {
         if self.rename.is_none() && self.dir_mtime() != self.dir_stamp {
             self.reload();
         }
+        self.refresh_places();
+    }
+
+    /// The folder being shown changed on disk (inotify).
+    pub fn on_dir_changed(&mut self) {
+        if !self.cwd.exists() {
+            self.refresh_places();
+            if !self.cwd.exists() {
+                self.navigate(fsops::home_dir());
+            }
+        } else if self.rename.is_some() {
+            // Don't yank the inline editor away; reload once it closes.
+            self.stale = true;
+        } else {
+            self.reload();
+        }
+    }
+
+    /// Reloads a listing that changed while renaming, once the rename is over.
+    pub fn flush_stale(&mut self) {
+        if self.stale && self.rename.is_none() {
+            self.reload();
+        }
+    }
+
+    /// Mounts and trash state (sidebar).
+    pub fn refresh_places(&mut self) {
         let mounts = fsops::list_mounts();
         let trash_empty = fsops::trash_is_empty();
         if mounts != self.mounts || trash_empty != self.trash_empty {
@@ -982,7 +1166,7 @@ impl App {
     // ------------------------------------------------------------------------
 
     fn entry(&self, vi: usize) -> &Entry {
-        &self.entries[self.visible[vi]]
+        &self.items()[self.visible[vi]]
     }
 
     fn is_selected(&self, vi: usize) -> bool {
@@ -1017,7 +1201,7 @@ impl App {
     fn selected_paths(&self) -> Vec<PathBuf> {
         self.visible
             .iter()
-            .map(|&i| &self.entries[i].path)
+            .map(|&i| &self.items()[i].path)
             .filter(|p| self.selected.contains(*p))
             .cloned()
             .collect()
@@ -1033,13 +1217,42 @@ impl App {
     // Layout
     // ------------------------------------------------------------------------
 
+    /// Current width of the Info panel (animated; collapses in very narrow windows).
+    fn info_w(&self) -> f32 {
+        (INFO_W.min((self.w - SIDEBAR_W - 280.0).max(0.0)) * self.info_t).round()
+    }
+
+    fn scope_visible(&self) -> bool {
+        !self.search.text.is_empty()
+    }
+
     fn content_rect(&self) -> Rect {
+        let top = TOOLBAR_H + if self.scope_visible() { SCOPE_H } else { 0.0 };
         Rect::new(
             SIDEBAR_W,
-            TOOLBAR_H,
-            (self.w - SIDEBAR_W).max(1.0),
-            (self.h - TOOLBAR_H - STATUS_H).max(1.0),
+            top,
+            (self.w - SIDEBAR_W - self.info_w()).max(1.0),
+            (self.h - top - STATUS_H).max(1.0),
         )
+    }
+
+    /// Indices into `visible` that intersect the viewport.
+    fn visible_range(&self) -> std::ops::Range<usize> {
+        let body = self.body_rect();
+        let n = self.visible.len();
+        match self.view {
+            ViewMode::Grid => {
+                let (cols, _) = self.grid_metrics();
+                let first_row = ((self.scroll - GRID_PAD) / CELL_H).floor().max(0.0) as usize;
+                let last_row = ((self.scroll + body.h) / CELL_H).ceil() as usize + 1;
+                (first_row * cols).min(n)..(last_row * cols).min(n)
+            }
+            ViewMode::List => {
+                let first = ((self.scroll - 4.0) / ROW_H).floor().max(0.0) as usize;
+                let last = ((self.scroll + body.h) / ROW_H).ceil() as usize + 1;
+                first.min(n)..last.min(n)
+            }
+        }
     }
 
     fn body_rect(&self) -> Rect {
@@ -1132,6 +1345,314 @@ impl App {
             }
         };
         (vi < self.visible.len() && self.item_rect(vi).contains(x, y)).then_some(vi)
+    }
+
+    // ------------------------------------------------------------------------
+    // Search
+    // ------------------------------------------------------------------------
+
+    fn clear_search(&mut self) {
+        self.search = TextField::default();
+        self.search_gen.fetch_add(1, Ordering::SeqCst);
+        self.found = None;
+        self.searching = false;
+    }
+
+    /// Re-filters (or restarts the recursive walk) after the query or scope changed.
+    fn search_changed(&mut self) {
+        self.scroll = 0.0;
+        let gen = self.search_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let needle = self.search.text.trim().to_string();
+        if self.search_subfolders && !needle.is_empty() {
+            self.found = Some(Vec::new());
+            self.searching = true;
+            let tx = self.ops_tx.clone();
+            let current = self.search_gen.clone();
+            let root = self.cwd.clone();
+            let hidden = self.show_hidden;
+            std::thread::spawn(move || {
+                fsops::search_tree(&root, &needle, hidden, SEARCH_LIMIT, |entries| {
+                    if current.load(Ordering::SeqCst) != gen {
+                        return false;
+                    }
+                    entries.is_empty()
+                        || tx
+                            .send(OpMsg::Found {
+                                gen,
+                                entries,
+                                done: false,
+                            })
+                            .is_ok()
+                });
+                let _ = tx.send(OpMsg::Found {
+                    gen,
+                    entries: Vec::new(),
+                    done: true,
+                });
+            });
+        } else {
+            self.found = None;
+            self.searching = false;
+        }
+        self.rebuild_view();
+    }
+
+    fn set_search_scope(&mut self, subfolders: bool) {
+        if self.search_subfolders != subfolders {
+            self.search_subfolders = subfolders;
+            self.save_prefs();
+            self.search_changed();
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Info panel & thumbnails
+    // ------------------------------------------------------------------------
+
+    fn toggle_info(&mut self) {
+        self.info_open = !self.info_open;
+        self.info_anim = Some((self.info_t, Instant::now()));
+        self.save_prefs();
+        self.dirty = true;
+    }
+
+    fn step_info_anim(&mut self) {
+        let target = if self.info_open { 1.0 } else { 0.0 };
+        match self.info_anim {
+            Some((from, t0)) => {
+                let p = (t0.elapsed().as_secs_f32() / INFO_ANIM.as_secs_f32()).min(1.0);
+                let eased = 1.0 - (1.0 - p).powi(3);
+                self.info_t = from + (target - from) * eased;
+                if p >= 1.0 {
+                    self.info_anim = None;
+                }
+            }
+            None => self.info_t = target,
+        }
+    }
+
+    /// `true` while a transition needs more frames.
+    pub fn is_animating(&self) -> bool {
+        self.info_anim.is_some()
+    }
+
+    /// Queues thumbnails for what is on screen (top rows first) and the Info preview.
+    fn request_thumbs(&mut self) {
+        let range = self.visible_range();
+        let items = self.found.as_deref().unwrap_or(&self.entries);
+        // The worker serves the newest request first, so queue bottom-up.
+        for vi in range.rev() {
+            if let Some(e) = self.visible.get(vi).and_then(|&i| items.get(i)) {
+                self.thumbs.request(e);
+            }
+        }
+        if self.info_t > 0.0 {
+            if let Some(e) = self.info.as_ref().and_then(|i| i.entry.as_ref()) {
+                self.thumbs.request(e);
+            }
+        }
+    }
+
+    /// Rebuilds the Info panel details when the shown item (or its metadata) changed.
+    fn refresh_info(&mut self) {
+        let sel = self.selected_paths();
+        let target = match sel.len() {
+            0 => self.cwd.clone(),
+            1 => sel[0].clone(),
+            _ => {
+                self.info = None;
+                return;
+            }
+        };
+        let Ok(lmeta) = fs::symlink_metadata(&target) else {
+            self.info = None;
+            return;
+        };
+        let is_link = lmeta.file_type().is_symlink();
+        let meta = if is_link {
+            fs::metadata(&target).unwrap_or(lmeta)
+        } else {
+            lmeta
+        };
+        if self
+            .info
+            .as_ref()
+            .is_some_and(|i| i.path == target && i.mtime == meta.mtime() && i.ctime == meta.ctime())
+        {
+            return;
+        }
+        let name = self.display_name(&target);
+        let entry = fsops::entry_for(target.clone(), name);
+        let is_dir = meta.is_dir();
+        let date = |t: Option<i64>| t.map(fsops::format_date).unwrap_or_else(|| "--".to_string());
+        let created = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        let mut kind = entry
+            .as_ref()
+            .map(|e| e.kind_label.clone())
+            .unwrap_or_default();
+        if is_link {
+            kind.push_str(" (Alias)");
+        }
+        let mut rows = vec![
+            ("Kind", kind),
+            ("Size", String::new()),
+            (
+                "Where",
+                target
+                    .parent()
+                    .map(tilde)
+                    .unwrap_or_else(|| "--".to_string()),
+            ),
+            ("Created", date(created)),
+            ("Modified", date(Some(meta.mtime()))),
+            ("Last opened", date(Some(meta.atime()))),
+            ("Permissions", fsops::permissions_label(meta.mode())),
+            (
+                "Owner",
+                format!(
+                    "{} : {}",
+                    fsops::user_name(meta.uid()),
+                    fsops::group_name(meta.gid())
+                ),
+            ),
+            ("MIME type", fsops::mime_type(&target, is_dir)),
+        ];
+        if is_link {
+            if let Ok(dest) = fs::read_link(&target) {
+                rows.insert(3, ("Original", dest.to_string_lossy().into_owned()));
+            }
+        }
+        let is_volume = target == Path::new("/") || self.mounts.iter().any(|m| m.path == target);
+        if is_dir && !is_volume {
+            // Folder sizes are computed in the background, like Finder.
+            let gen = self.size_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let current = self.size_gen.clone();
+            let tx = self.ops_tx.clone();
+            let path = target.clone();
+            std::thread::spawn(move || {
+                let keep_going = || current.load(Ordering::SeqCst) == gen;
+                if let Some((bytes, items)) = fsops::tree_size(&path, keep_going) {
+                    let _ = tx.send(OpMsg::FolderSize { path, bytes, items });
+                }
+            });
+        }
+        self.info = Some(Info {
+            path: target,
+            mtime: meta.mtime(),
+            ctime: meta.ctime(),
+            entry,
+            is_dir,
+            size: meta.len(),
+            rows,
+            folder: None,
+        });
+    }
+
+    /// The Size row's text for the Info panel.
+    fn info_size_text(&self, info: &Info) -> String {
+        if !info.is_dir {
+            return format!(
+                "{} ({})",
+                fsops::format_size(info.size),
+                fsops::format_bytes_exact(info.size)
+            );
+        }
+        let is_volume =
+            info.path == Path::new("/") || self.mounts.iter().any(|m| m.path == info.path);
+        if is_volume {
+            return match fsops::free_space(&info.path) {
+                Some((avail, total)) => format!(
+                    "{} available of {}",
+                    fsops::format_size(avail),
+                    fsops::format_size(total)
+                ),
+                None => "--".to_string(),
+            };
+        }
+        match info.folder {
+            Some((bytes, items)) => format!(
+                "{} for {} item{}",
+                fsops::format_size(bytes),
+                items,
+                if items == 1 { "" } else { "s" }
+            ),
+            None => "Calculating…".to_string(),
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Drag & drop
+    // ------------------------------------------------------------------------
+
+    pub fn set_mods(&mut self, m: Mods) {
+        self.mods = m;
+        if self.drag.as_ref().is_some_and(|d| d.active) {
+            let (x, y) = self.pointer;
+            let target = self.drop_target_at(x, y);
+            if let Some(d) = self.drag.as_mut() {
+                d.target = target;
+            }
+            self.cursor = if m.ctrl {
+                CursorKind::Copy
+            } else {
+                CursorKind::Grabbing
+            };
+            self.dirty = true;
+        }
+    }
+
+    /// The folder under the pointer that would accept the dragged items.
+    fn drop_target_at(&self, x: f32, y: f32) -> Option<PathBuf> {
+        let drag = self.drag.as_ref()?;
+        let cand = match self.hit_at(x, y) {
+            Some(Hit::Place(i)) => self.places.get(i).map(|p| p.path.clone()),
+            Some(Hit::Crumb(p)) => Some(p),
+            Some(_) => None,
+            None => self
+                .item_at(x, y)
+                .map(|vi| self.entry(vi))
+                .filter(|e| e.is_dir)
+                .map(|e| e.path.clone()),
+        }?;
+        // Never into itself or a descendant; a plain move into the current parent is a no-op.
+        let into_self = drag
+            .paths
+            .iter()
+            .any(|src| cand == *src || cand.starts_with(src));
+        let no_op = !self.mods.ctrl
+            && drag
+                .paths
+                .iter()
+                .all(|src| src.parent() == Some(cand.as_path()));
+        (!into_self && !no_op).then_some(cand)
+    }
+
+    fn drop_target(&self) -> Option<&PathBuf> {
+        self.drag
+            .as_ref()
+            .filter(|d| d.active)
+            .and_then(|d| d.target.as_ref())
+    }
+
+    /// Moves (or with Ctrl copies) dropped items into `target`; the Trash trashes them.
+    fn drop_paths(&mut self, paths: Vec<PathBuf>, target: PathBuf, copy: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        if target == fsops::trash_files_dir() {
+            self.run_job(Job::Trash(paths));
+            return;
+        }
+        self.run_job(Job::Paste {
+            mode: if copy { ClipMode::Copy } else { ClipMode::Cut },
+            sources: paths,
+            dest: target,
+            from_clipboard: false,
+        });
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
@@ -1235,6 +1756,16 @@ impl App {
         let dest = dir.join(&new_name);
         match fs::rename(&old, &dest) {
             Ok(()) => {
+                // Keep a renamed search result in the results list.
+                if let Some(e) = self
+                    .found
+                    .as_mut()
+                    .and_then(|f| f.iter_mut().find(|e| e.path == old))
+                {
+                    if let Some(new_entry) = fsops::entry_for(dest.clone(), new_name.clone()) {
+                        *e = new_entry;
+                    }
+                }
                 self.reload();
                 self.select_paths(&[dest]);
             }
@@ -1252,7 +1783,9 @@ impl App {
         let path = fsops::unique_numbered(&self.cwd, "untitled folder");
         match fs::create_dir(&path) {
             Ok(()) => {
-                self.search = TextField::default();
+                if !self.search.text.is_empty() {
+                    self.clear_search();
+                }
                 self.reload();
                 self.select_paths(&[path]);
                 self.start_rename();
@@ -1289,6 +1822,7 @@ impl App {
                 mode,
                 sources,
                 dest: self.cwd.clone(),
+                from_clipboard: true,
             });
         }
     }
@@ -1369,7 +1903,12 @@ impl App {
 
     fn toggle_hidden(&mut self) {
         self.show_hidden = !self.show_hidden;
-        self.rebuild_view();
+        if self.found.is_some() {
+            // The recursive walk skips hidden folders, so it has to run again.
+            self.search_changed();
+        } else {
+            self.rebuild_view();
+        }
         self.save_prefs();
     }
 
@@ -1455,6 +1994,19 @@ impl App {
                     let _ = fsops::open_new_window(&p.path);
                 }
             }
+            Action::ToggleInfo => self.toggle_info(),
+            Action::Pin(path) => {
+                if !self.pinned.contains(&path) {
+                    self.pinned.push(path);
+                    self.save_prefs();
+                    self.rebuild_places();
+                }
+            }
+            Action::Unpin(path) => {
+                self.pinned.retain(|p| *p != path);
+                self.save_prefs();
+                self.rebuild_places();
+            }
             Action::Eject(i) => {
                 let Some(mount) = self.places.get(i).and_then(|p| p.mount.clone()) else {
                     return;
@@ -1503,6 +2055,7 @@ impl App {
                     mode,
                     sources,
                     dest,
+                    from_clipboard,
                 } => {
                     let label = if mode == ClipMode::Copy {
                         "Copying"
@@ -1524,7 +2077,12 @@ impl App {
                                     Ok(src.clone())
                                 } else {
                                     let target = fsops::unique_copy_name(&dest, &name, is_dir);
-                                    fsops::move_path(src, &target).map(|_| target)
+                                    let res = fsops::move_path(src, &target).map(|_| target);
+                                    // Dragged out of the Trash by hand: drop its .trashinfo.
+                                    if res.is_ok() && fsops::is_in_trash(src) {
+                                        fsops::forget_trash_info(src);
+                                    }
+                                    res
                                 }
                             }
                         };
@@ -1533,7 +2091,7 @@ impl App {
                             Err(e) => errors.push(format!("“{name}”: {e}")),
                         }
                     }
-                    clear_clipboard = mode == ClipMode::Cut && errors.is_empty();
+                    clear_clipboard = from_clipboard && mode == ClipMode::Cut && errors.is_empty();
                 }
                 Job::Trash(paths) => {
                     let total = paths.len();
@@ -1579,6 +2137,28 @@ impl App {
 
     pub fn on_op(&mut self, msg: OpMsg) {
         match msg {
+            OpMsg::Thumb { path, mtime, thumb } => self.thumbs.finish(path, mtime, thumb),
+            OpMsg::Found {
+                gen,
+                entries,
+                done,
+            } => {
+                if gen != self.search_gen.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(found) = self.found.as_mut() {
+                    found.extend(entries);
+                }
+                if done {
+                    self.searching = false;
+                }
+                self.rebuild_view();
+            }
+            OpMsg::FolderSize { path, bytes, items } => {
+                if let Some(info) = self.info.as_mut().filter(|i| i.path == path) {
+                    info.folder = Some((bytes, items));
+                }
+            }
             OpMsg::Progress { label, done, total } => self.progress = Some((label, done, total)),
             OpMsg::Done {
                 errors,
@@ -1654,6 +2234,18 @@ impl App {
                 "",
             ));
         }
+        items.push(MenuItem::sep());
+        items.push(
+            MenuItem::new("Get Info", Action::ToggleInfo, "Ctrl+I").checked(self.info_open),
+        );
+        if single_dir {
+            let path = self.entry(sel[0]).path.clone();
+            items.push(if self.pinned.contains(&path) {
+                MenuItem::new("Remove from Sidebar", Action::Unpin(path), "")
+            } else {
+                MenuItem::new("Add to Sidebar", Action::Pin(path), "")
+            });
+        }
         items.extend([
             MenuItem::sep(),
             MenuItem::new("Rename…", Action::Rename, "F2").enabled(single),
@@ -1690,6 +2282,22 @@ impl App {
                     .enabled(fsops::clipboard_read().is_some()),
             );
             items.push(MenuItem::sep());
+            let name = self.title();
+            if self.pinned.contains(&self.cwd) {
+                items.push(MenuItem::new(
+                    &format!("Remove “{name}” from Sidebar"),
+                    Action::Unpin(self.cwd.clone()),
+                    "",
+                ));
+                items.push(MenuItem::sep());
+            } else if !self.places.iter().any(|p| p.path == self.cwd) {
+                items.push(MenuItem::new(
+                    &format!("Add “{name}” to Sidebar"),
+                    Action::Pin(self.cwd.clone()),
+                    "",
+                ));
+                items.push(MenuItem::sep());
+            }
         }
         items.extend([
             MenuItem::new("as Icons", Action::SetView(ViewMode::Grid), "Ctrl+1")
@@ -1705,6 +2313,8 @@ impl App {
                 Action::ToggleHidden,
                 "Ctrl+H",
             ),
+            MenuItem::new("Show Info Panel", Action::ToggleInfo, "Ctrl+I")
+                .checked(self.info_open),
             MenuItem::sep(),
             MenuItem::new("Open in New Window", Action::OpenNewWindow, ""),
             MenuItem::new("Copy Path", Action::CopyPath, ""),
@@ -1719,6 +2329,14 @@ impl App {
             MenuItem::new("Open in New Window", Action::OpenPlaceNewWindow(i), ""),
         ];
         let place = &self.places[i];
+        if place.pinned {
+            items.push(MenuItem::sep());
+            items.push(MenuItem::new(
+                "Remove from Sidebar",
+                Action::Unpin(place.path.clone()),
+                "",
+            ));
+        }
         if place.mount.as_ref().is_some_and(|m| m.removable) {
             items.push(MenuItem::sep());
             items.push(MenuItem::new(
@@ -1767,6 +2385,26 @@ impl App {
         if self.band.is_some() {
             self.update_band(x, y);
             return;
+        }
+        if let Some(drag) = self.drag.as_ref() {
+            let (sx, sy) = drag.start;
+            if drag.active || (x - sx).hypot(y - sy) > DRAG_THRESHOLD {
+                let target = self.drop_target_at(x, y);
+                if let Some(d) = self.drag.as_mut() {
+                    d.active = true;
+                    d.target = target;
+                }
+                self.last_click = None;
+                self.hover_item = None;
+                self.hover_hit = None;
+                self.cursor = if self.mods.ctrl {
+                    CursorKind::Copy
+                } else {
+                    CursorKind::Grabbing
+                };
+                self.dirty = true;
+                return;
+            }
         }
         let hit = self.hit_at(x, y);
         let item = if self.menu.is_none() && self.dialog.is_none() && hit.is_none() {
@@ -1837,10 +2475,22 @@ impl App {
     pub fn button(&mut self, x: f32, y: f32, button: u32, pressed: bool, m: Mods) {
         self.dirty = true;
         self.pointer = (x, y);
+        self.mods = m;
         if !pressed {
             if button == BTN_LEFT {
                 self.band = None;
                 self.scroll_drag = None;
+                if let Some(drag) = self.drag.take() {
+                    if drag.active {
+                        self.cursor = CursorKind::Default;
+                        // Re-evaluate with the final modifiers (Ctrl = copy).
+                        self.drag = Some(drag);
+                        let target = self.drop_target_at(x, y);
+                        if let (Some(drag), Some(target)) = (self.drag.take(), target) {
+                            self.drop_paths(drag.paths, target, m.ctrl);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -1917,6 +2567,15 @@ impl App {
                         self.open_selection();
                     } else {
                         self.last_click = Some((now, vi));
+                        if self.is_selected(vi) {
+                            // Pressing a selected item may start dragging the selection.
+                            self.drag = Some(Drag {
+                                start: (x, y),
+                                paths: self.selected_paths(),
+                                active: false,
+                                target: None,
+                            });
+                        }
                     }
                 }
                 None => {
@@ -1987,10 +2646,12 @@ impl App {
                 self.search.set_cursor(self.search.len(), false);
             }
             Hit::SearchClear => {
-                self.search = TextField::default();
+                self.clear_search();
                 self.search_focus = true;
                 self.rebuild_view();
             }
+            Hit::ToggleInfo => self.toggle_info(),
+            Hit::Scope(subfolders) => self.set_search_scope(subfolders),
             Hit::Place(i) => self.perform(Action::OpenPlace(i)),
             Hit::Eject(i) => self.perform(Action::Eject(i)),
             Hit::Header(key) => self.set_sort(key),
@@ -2080,6 +2741,10 @@ impl App {
                     self.perform(Action::Refresh);
                     true
                 }
+                k::KEY_i => {
+                    self.toggle_info();
+                    true
+                }
                 _ => false,
             };
             if handled {
@@ -2108,8 +2773,7 @@ impl App {
                 _ => {}
             }
             if self.search.text != before {
-                self.scroll = 0.0;
-                self.rebuild_view();
+                self.search_changed();
             }
             return;
         }
@@ -2120,7 +2784,7 @@ impl App {
                     self.selected = self
                         .visible
                         .iter()
-                        .map(|&i| self.entries[i].path.clone())
+                        .map(|&i| self.items()[i].path.clone())
                         .collect();
                 }
                 k::KEY_c => self.clipboard_set(ClipMode::Copy),
@@ -2162,7 +2826,7 @@ impl App {
             k::KEY_F5 => self.perform(Action::Refresh),
             k::KEY_Escape => {
                 if !self.search.text.is_empty() {
-                    self.search = TextField::default();
+                    self.clear_search();
                     self.rebuild_view();
                 } else {
                     self.selected.clear();
@@ -2180,6 +2844,13 @@ impl App {
             k::KEY_Page_Down | k::KEY_KP_Page_Down => self.move_focus(page, m.shift),
             k::KEY_Home | k::KEY_KP_Home => self.move_focus(isize::MIN / 2, m.shift),
             k::KEY_End | k::KEY_KP_End => self.move_focus(isize::MAX / 2, m.shift),
+            // Space toggles the preview panel (Quick Look) unless it continues a type-ahead.
+            k::KEY_space
+                if self.typeahead.0.is_empty()
+                    || self.typeahead.1.elapsed() > Duration::from_millis(900) =>
+            {
+                self.toggle_info()
+            }
             _ => {
                 if text == "/" || text == "~" {
                     self.open_goto(text);
@@ -2340,6 +3011,12 @@ impl App {
     // ========================================================================
 
     pub fn draw(&mut self, c: &mut Canvas) {
+        self.step_info_anim();
+        self.clamp_scroll();
+        if self.info_t > 0.0 {
+            self.refresh_info();
+        }
+        self.request_thumbs();
         let mut hits = Vec::new();
         c.clear(Rgba::new(0, 0, 0, 0.0));
         c.fill_rect(
@@ -2353,6 +3030,8 @@ impl App {
         self.draw_content(c, &mut hits);
         self.draw_toolbar(c, &mut hits);
         self.draw_status(c);
+        self.draw_info(c);
+        self.draw_drag(c);
         if self.menu.is_some() {
             self.draw_menu(c, &mut hits);
         }
@@ -2384,7 +3063,10 @@ impl App {
             let row = Rect::new(8.0, y, SIDEBAR_W - 16.0, SIDE_ROW_H - 2.0);
             let active = self.cwd == place.path;
             let hovered = self.hover_hit == Some(Hit::Place(i));
-            if active {
+            if self.drop_target() == Some(&place.path) {
+                c.fill_rrect(row.x, row.y, row.w, row.h, 6.0, t.accent.alpha(0.28));
+                c.stroke_rrect(row.x, row.y, row.w, row.h, 6.0, 1.5, t.accent);
+            } else if active {
                 c.fill_rrect(row.x, row.y, row.w, row.h, 6.0, t.active);
             } else if hovered {
                 c.fill_rrect(row.x, row.y, row.w, row.h, 6.0, t.hover);
@@ -2478,9 +3160,24 @@ impl App {
         self.draw_segmented(c, seg, hits);
         self.draw_search(c, sr, hits);
 
+        // Info / preview panel toggle.
+        let ib = Rect::new(seg.x - 8.0 - 32.0, cy - 14.0, 32.0, 28.0);
+        if self.info_open {
+            c.fill_rrect(ib.x, ib.y, ib.w, ib.h, 7.0, t.active);
+        } else if self.hover_hit == Some(Hit::ToggleInfo) {
+            c.fill_rrect(ib.x, ib.y, ib.w, ib.h, 7.0, t.hover);
+        }
+        icons::info_glyph(
+            c,
+            ib.x + ib.w * 0.5,
+            cy,
+            if self.info_open { t.accent } else { t.text2 },
+        );
+        hits.push((ib, Hit::ToggleInfo));
+
         // Breadcrumbs.
         let bx0 = x0 + 12.0 + 64.0 + 10.0;
-        let avail = (seg.x - 12.0 - bx0).max(40.0);
+        let avail = (ib.x - 10.0 - bx0).max(40.0);
         let crumbs = self.breadcrumbs();
         let sep_w = 18.0;
         let widths: Vec<f32> = crumbs
@@ -2507,7 +3204,9 @@ impl App {
             let w = c.text_width("…", 13.0, false) + 12.0;
             let r = Rect::new(x, cy - 12.0, w, 24.0);
             let target = crumbs[first - 1].1.clone();
-            if self.hover_hit == Some(Hit::Crumb(target.clone())) {
+            if self.drop_target() == Some(&target) {
+                c.fill_rrect(r.x, r.y, r.w, r.h, 6.0, t.accent.alpha(0.28));
+            } else if self.hover_hit == Some(Hit::Crumb(target.clone())) {
                 c.fill_rrect(r.x, r.y, r.w, r.h, 6.0, t.hover);
             }
             c.text_mid(x + 6.0, cy, "…", 13.0, false, t.text2);
@@ -2522,7 +3221,10 @@ impl App {
             let room = (bx0 + avail - x).max(20.0);
             let w = widths[i].min(room);
             let r = Rect::new(x, cy - 12.0, w, 24.0);
-            if !last && self.hover_hit == Some(Hit::Crumb(path.clone())) {
+            if self.drop_target() == Some(path) {
+                c.fill_rrect(r.x, r.y, r.w, r.h, 6.0, t.accent.alpha(0.28));
+                c.stroke_rrect(r.x, r.y, r.w, r.h, 6.0, 1.5, t.accent);
+            } else if !last && self.hover_hit == Some(Hit::Crumb(path.clone())) {
                 c.fill_rrect(r.x, r.y, r.w, r.h, 6.0, t.hover);
             }
             let shown = c.ellipsize(label, 13.0, last, w - 12.0);
@@ -2630,6 +3332,9 @@ impl App {
         let t = &self.theme;
         let content = self.content_rect();
         let body = self.body_rect();
+        if self.scope_visible() {
+            self.draw_scope_bar(c, content, hits);
+        }
         if self.view == ViewMode::List {
             self.draw_list_header(c, content, hits);
         }
@@ -2638,7 +3343,9 @@ impl App {
         if let Some(err) = &self.load_error {
             self.draw_empty(c, body, err);
         } else if self.visible.is_empty() {
-            let msg = if !self.search.text.is_empty() {
+            let msg = if self.searching {
+                "Searching…".to_string()
+            } else if !self.search.text.is_empty() {
                 format!("No items match “{}”", self.search.text)
             } else if self.in_trash() {
                 "Trash is empty".to_string()
@@ -2648,7 +3355,7 @@ impl App {
             self.draw_empty(c, body, &msg);
         } else {
             match self.view {
-                ViewMode::Grid => self.draw_grid(c, body, hits),
+                ViewMode::Grid => self.draw_grid(c, hits),
                 ViewMode::List => self.draw_list(c, body, hits),
             }
         }
@@ -2687,6 +3394,39 @@ impl App {
         c.reset_clip();
     }
 
+    /// Finder-style "Search: “Folder” | Including Subfolders" scope bar.
+    fn draw_scope_bar(&self, c: &mut Canvas, content: Rect, hits: &mut Vec<(Rect, Hit)>) {
+        let t = &self.theme;
+        let y = content.y - SCOPE_H;
+        let cy = y + SCOPE_H * 0.5;
+        c.fill_rect(content.x, y, content.w, SCOPE_H, t.window);
+        c.hline(content.x, y + SCOPE_H - 1.0 / c.s, content.w, t.sep);
+        let saved = c.clip_state();
+        c.set_clip(content.x, y, content.w, SCOPE_H);
+        let mut x = content.x + 14.0;
+        x += c.text_mid(x, cy, "Search:", 12.0, false, t.text3) + 8.0;
+        let here = format!("“{}”", c.ellipsize(&self.title(), 12.0, true, 200.0));
+        for (label, subfolders) in [(here.as_str(), false), ("Including Subfolders", true)] {
+            let on = self.search_subfolders == subfolders;
+            let w = c.text_width(label, 12.0, on) + 18.0;
+            let r = Rect::new(x, cy - 11.0, w, 22.0);
+            if on {
+                c.fill_rrect(r.x, r.y, r.w, r.h, 6.0, t.active);
+            } else if self.hover_hit == Some(Hit::Scope(subfolders)) {
+                c.fill_rrect(r.x, r.y, r.w, r.h, 6.0, t.hover);
+            }
+            c.text_mid(x + 9.0, cy, label, 12.0, on, if on { t.text } else { t.text2 });
+            hits.push((r, Hit::Scope(subfolders)));
+            x += w + 6.0;
+        }
+        if self.searching {
+            let label = "Searching…";
+            let w = c.text_width(label, 11.5, false);
+            c.text_mid(content.x + content.w - 14.0 - w, cy, label, 11.5, false, t.text3);
+        }
+        c.restore_clip(saved);
+    }
+
     fn draw_empty(&self, c: &mut Canvas, body: Rect, msg: &str) {
         let t = &self.theme;
         let lines = c.wrap(msg, 14.0, false, (body.w - 60.0).max(80.0));
@@ -2698,7 +3438,9 @@ impl App {
     }
 
     fn icon_for(&self, c: &mut Canvas, e: &Entry, x: f32, y: f32, size: f32) {
-        if e.is_dir {
+        if let Some(thumb) = self.thumbs.get(e) {
+            self.draw_thumb(c, thumb, x, y, size, size);
+        } else if e.is_dir {
             let emblem = if e.path == fsops::trash_files_dir() {
                 Some(SideGlyph::Trash)
             } else {
@@ -2714,6 +3456,19 @@ impl App {
         }
     }
 
+    /// An image thumbnail fitted (aspect preserved) and centred in the `bw`×`bh` box.
+    fn draw_thumb(&self, c: &mut Canvas, thumb: &Thumb, x: f32, y: f32, bw: f32, bh: f32) {
+        let k = (bw / thumb.w as f32).min(bh / thumb.h as f32);
+        let (w, h) = ((thumb.w as f32 * k).max(1.0), (thumb.h as f32 * k).max(1.0));
+        let (ix, iy) = (x + (bw - w) * 0.5, y + (bh - h) * 0.5);
+        let r = (bw.min(bh) * 0.06).clamp(1.5, 8.0);
+        if bw >= 32.0 {
+            c.shadow(ix, iy + 1.5, w, h, r, 3.0, Rgba::new(0, 0, 0, 0.28));
+        }
+        c.image(ix, iy, w, h, r, &thumb.px, thumb.w, thumb.h);
+        c.stroke_rrect(ix, iy, w, h, r, 1.0 / c.s, self.theme.sep.alpha(1.4));
+    }
+
     fn selection_bg(&self) -> Rgba {
         if self.focused {
             self.theme.selection
@@ -2722,20 +3477,33 @@ impl App {
         }
     }
 
-    fn draw_grid(&self, c: &mut Canvas, body: Rect, hits: &mut Vec<(Rect, Hit)>) {
+    fn draw_grid(&self, c: &mut Canvas, hits: &mut Vec<(Rect, Hit)>) {
         let t = &self.theme;
-        let (cols, _) = self.grid_metrics();
-        let first_row = ((self.scroll - GRID_PAD) / CELL_H).floor().max(0.0) as usize;
-        let last_row = ((self.scroll + body.h) / CELL_H).ceil() as usize + 1;
-        let start = first_row * cols;
-        let end = (last_row * cols).min(self.visible.len());
-        for vi in start..end {
+        for vi in self.visible_range() {
             let e = self.entry(vi);
             let r = self.item_rect(vi);
             let selected = self.is_selected(vi);
             let icon_x = r.x + (r.w - GRID_ICON) * 0.5;
             let icon_y = r.y + 6.0;
-            if selected {
+            if self.drop_target() == Some(&e.path) {
+                c.fill_rrect(
+                    icon_x - 6.0,
+                    icon_y - 5.0,
+                    GRID_ICON + 12.0,
+                    GRID_ICON + 10.0,
+                    8.0,
+                    t.accent.alpha(0.25),
+                );
+                c.stroke_rrect(
+                    icon_x - 6.0,
+                    icon_y - 5.0,
+                    GRID_ICON + 12.0,
+                    GRID_ICON + 10.0,
+                    8.0,
+                    1.5,
+                    t.accent,
+                );
+            } else if selected {
                 c.fill_rrect(
                     icon_x - 6.0,
                     icon_y - 5.0,
@@ -2898,8 +3666,8 @@ impl App {
         let t = &self.theme;
         let content = self.content_rect();
         let (name_w, cols) = self.list_columns(content);
+        let range = self.visible_range();
         let first = ((self.scroll - 4.0) / ROW_H).floor().max(0.0) as usize;
-        let last = (((self.scroll + body.h) / ROW_H).ceil() as usize + 1).min(self.visible.len());
 
         // Zebra stripes across the whole body, aligned with rows.
         let mut row = first;
@@ -2914,11 +3682,14 @@ impl App {
             row += 1;
         }
 
-        for vi in first..last {
+        for vi in range {
             let e = self.entry(vi);
             let r = self.item_rect(vi);
             let selected = self.is_selected(vi);
-            if selected {
+            if self.drop_target() == Some(&e.path) {
+                c.fill_rrect(r.x, r.y, r.w, r.h, 5.0, t.accent.alpha(0.25));
+                c.stroke_rrect(r.x, r.y, r.w, r.h, 5.0, 1.5, t.accent);
+            } else if selected {
                 c.fill_rrect(r.x, r.y, r.w, r.h, 5.0, self.selection_bg());
             } else if self.hover_item == Some(vi) {
                 c.fill_rrect(r.x, r.y, r.w, r.h, 5.0, t.hover);
@@ -2998,8 +3769,9 @@ impl App {
     fn draw_status(&self, c: &mut Canvas) {
         let t = &self.theme;
         let y = self.h - STATUS_H;
-        c.fill_rect(SIDEBAR_W, y, self.w - SIDEBAR_W, STATUS_H, t.window);
-        c.hline(SIDEBAR_W, y, self.w - SIDEBAR_W, t.sep);
+        let sw = self.w - SIDEBAR_W - self.info_w();
+        c.fill_rect(SIDEBAR_W, y, sw, STATUS_H, t.window);
+        c.hline(SIDEBAR_W, y, sw, t.sep);
         let n = self.visible.len();
         let mut s = if n == 1 {
             "1 item".to_string()
@@ -3016,7 +3788,23 @@ impl App {
         if self.show_hidden {
             s.push_str(" · hidden files shown");
         }
-        let cx = SIDEBAR_W + (self.w - SIDEBAR_W) * 0.5;
+        // Recursive search: show where the focused result lives.
+        if self.found.is_some() {
+            if let Some(parent) = self.focused_path().as_deref().and_then(Path::parent) {
+                let rel = parent.strip_prefix(&self.cwd).unwrap_or(parent);
+                s = format!(
+                    "{s}  —  {} › {}",
+                    self.title(),
+                    if rel.as_os_str().is_empty() {
+                        ".".to_string()
+                    } else {
+                        rel.to_string_lossy().into_owned()
+                    }
+                );
+            }
+        }
+        let s = c.ellipsize_middle(&s, 11.5, false, (sw - 220.0).max(80.0));
+        let cx = SIDEBAR_W + sw * 0.5;
         c.text_center(cx, y + STATUS_H * 0.5, &s, 11.5, false, t.text2);
         if self.jobs_running > 0 {
             let label = match &self.progress {
@@ -3032,6 +3820,161 @@ impl App {
                 true,
                 t.accent,
             );
+        }
+    }
+
+    /// Finder-style preview / Get Info panel sliding in from the right.
+    fn draw_info(&self, c: &mut Canvas) {
+        let iw = self.info_w();
+        if iw < 1.0 {
+            return;
+        }
+        let t = &self.theme;
+        let (x, y0, h) = (self.w - iw, TOOLBAR_H, self.h - TOOLBAR_H);
+        c.fill_rect(x, y0, iw, h, t.window);
+        c.vline(x, y0, h, t.sep);
+        let saved = c.clip_state();
+        c.set_clip(x + 1.0, y0, iw - 1.0, h);
+        // Laid out at full width so the panel is revealed rather than squeezed.
+        let full = INFO_W.min((self.w - SIDEBAR_W - 280.0).max(0.0));
+        let px = x + 18.0;
+        let inner = full - 36.0;
+        let mut y = y0 + 18.0;
+
+        let sel = self.selected_paths();
+        if sel.len() > 1 {
+            // Multiple items: stacked icons + totals.
+            let items = self.items();
+            let chosen: Vec<&Entry> = items.iter().filter(|e| self.selected.contains(&e.path)).collect();
+            let preview_h = 132.0;
+            for (k, e) in chosen.iter().take(3).enumerate().rev() {
+                let off = k as f32 * 10.0;
+                self.icon_for(c, e, px + inner * 0.5 - 40.0 + off, y + 18.0 - off * 0.6, 80.0);
+            }
+            y += preview_h + 10.0;
+            let title = format!("{} items", sel.len());
+            c.text_center(px + inner * 0.5, y, &title, 14.0, true, t.text);
+            y += 20.0;
+            let bytes: u64 = chosen.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+            let folders = chosen.iter().filter(|e| e.is_dir).count();
+            let sub = if folders > 0 {
+                format!("{} · {} folder{}", fsops::format_size(bytes), folders, if folders == 1 { "" } else { "s" })
+            } else {
+                fsops::format_size(bytes)
+            };
+            c.text_center(px + inner * 0.5, y, &sub, 12.0, false, t.text2);
+            c.restore_clip(saved);
+            return;
+        }
+        let Some(info) = self.info.as_ref() else {
+            c.restore_clip(saved);
+            return;
+        };
+
+        // Preview: thumbnail for images, a large icon otherwise.
+        let preview = Rect::new(px, y, inner, 150.0);
+        let thumb = info.entry.as_ref().and_then(|e| self.thumbs.get(e));
+        if let Some(thumb) = thumb {
+            self.draw_thumb(c, thumb, preview.x, preview.y, preview.w, preview.h);
+        } else if let Some(e) = info.entry.as_ref() {
+            let s = 104.0;
+            self.icon_for(c, e, px + (inner - s) * 0.5, y + (preview.h - s) * 0.5, s);
+        }
+        y += preview.h + 16.0;
+
+        let name = info
+            .entry
+            .as_ref()
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| self.display_name(&info.path));
+        for line in c.wrap(&name, 14.0, true, inner).into_iter().take(3) {
+            c.text_center(px + inner * 0.5, y, &line, 14.0, true, t.text);
+            y += 19.0;
+        }
+        let kind = info.rows.first().map(|r| r.1.clone()).unwrap_or_default();
+        let size = self.info_size_text(info);
+        let short_size = size.split(" (").next().unwrap_or("").to_string();
+        let sub = c.ellipsize(&format!("{kind} — {short_size}"), 12.0, false, inner);
+        c.text_center(px + inner * 0.5, y, &sub, 12.0, false, t.text2);
+        y += 22.0;
+
+        c.hline(px, y, inner, t.sep);
+        y += 14.0;
+        c.text(px, y + 10.0, "Information", 12.0, true, t.text);
+        y += 26.0;
+
+        let mut rows: Vec<(&str, String)> = info.rows.clone();
+        for row in rows.iter_mut() {
+            if row.0 == "Size" {
+                row.1 = size.clone();
+            }
+        }
+        if let Some(th) = thumb {
+            rows.insert(2, ("Dimensions", format!("{} × {}", th.src_w, th.src_h)));
+        }
+        let label_w = 84.0;
+        for (label, value) in rows {
+            if y > self.h - 20.0 {
+                break;
+            }
+            c.text(px, y + 10.0, label, 11.5, false, t.text3);
+            let max_w = inner - label_w;
+            let lines = if label == "Where" || label == "Original" || label == "MIME type" {
+                vec![c.ellipsize_middle(&value, 11.5, false, max_w)]
+            } else {
+                c.wrap(&value, 11.5, false, max_w).into_iter().take(2).collect()
+            };
+            for line in &lines {
+                let w = c.text_width(line, 11.5, false);
+                c.text(px + inner - w, y + 10.0, line, 11.5, false, t.text);
+                y += 16.0;
+            }
+            y += 5.0;
+        }
+        c.restore_clip(saved);
+    }
+
+    /// The chip that follows the pointer while dragging items.
+    fn draw_drag(&self, c: &mut Canvas) {
+        let Some(drag) = self.drag.as_ref().filter(|d| d.active) else {
+            return;
+        };
+        let t = &self.theme;
+        let (x, y) = self.pointer;
+        let n = drag.paths.len();
+        let first = drag.paths.first();
+        let entry = self.items().iter().find(|e| Some(&e.path) == first);
+        let label = if n == 1 {
+            entry
+                .map(|e| e.name.clone())
+                .or_else(|| first.map(|p| self.display_name(p)))
+                .unwrap_or_default()
+        } else {
+            format!("{n} items")
+        };
+        let label = c.ellipsize(&label, 12.0, false, 180.0);
+        let w = 46.0 + c.text_width(&label, 12.0, false) + 14.0;
+        let (rx, ry, rh) = (x + 12.0, y + 10.0, 36.0);
+        c.shadow(rx, ry + 4.0, w, rh, 9.0, 14.0, Rgba::new(0, 0, 0, 0.32));
+        c.fill_rrect(rx, ry, w, rh, 9.0, t.menu);
+        c.stroke_rrect(rx, ry, w, rh, 9.0, 1.0, t.sep.alpha(1.6));
+        match entry {
+            Some(e) => self.icon_for(c, e, rx + 9.0, ry + 6.0, 24.0),
+            None => icons::file_icon(c, rx + 9.0, ry + 6.0, 24.0, fsops::FileKind::Other),
+        }
+        c.text_mid(rx + 42.0, ry + rh * 0.5, &label, 12.0, false, t.text);
+        if n > 1 {
+            let count = n.to_string();
+            let bw = (c.text_width(&count, 10.5, true) + 9.0).max(17.0);
+            c.fill_rrect(rx + 26.0, ry - 4.0, bw, 17.0, 8.5, t.destructive);
+            c.text_center(rx + 26.0 + bw * 0.5, ry + 4.5, &count, 10.5, true, Rgba::rgb(255, 255, 255));
+        }
+        if self.mods.ctrl {
+            // Copy badge.
+            let (bx, by) = (rx - 4.0, ry - 4.0);
+            c.fill_circle(bx + 7.5, by + 7.5, 7.5, Rgba::rgb(52, 199, 89));
+            c.line(bx + 4.0, by + 7.5, bx + 11.0, by + 7.5, 1.8, Rgba::rgb(255, 255, 255));
+            c.line(bx + 7.5, by + 4.0, bx + 7.5, by + 11.0, 1.8, Rgba::rgb(255, 255, 255));
         }
     }
 
@@ -3332,6 +4275,43 @@ mod tests {
             self.draw();
         }
 
+        fn pump_until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(&self.app) && Instant::now() < deadline {
+                self.ev
+                    .dispatch(Some(Duration::from_millis(20)), &mut self.app)
+                    .unwrap();
+                self.draw();
+            }
+            assert!(done(&self.app), "timed out waiting for {what}");
+        }
+
+        fn hit_center(&self, want: &Hit) -> (f32, f32) {
+            let r = self
+                .app
+                .hits
+                .iter()
+                .find(|(_, h)| h == want)
+                .map(|(r, _)| *r)
+                .unwrap_or_else(|| panic!("no hit region for {want:?}"));
+            (r.x + r.w * 0.5, r.y + r.h * 0.5)
+        }
+
+        /// Press on `from`, move past the drag threshold to `to`, release.
+        fn drag(&mut self, from: (f32, f32), to: (f32, f32), m: Mods) {
+            self.app.set_mods(m);
+            self.app.pointer_motion(from.0, from.1);
+            self.app.button(from.0, from.1, BTN_LEFT, true, m);
+            self.app.pointer_motion(from.0 + 12.0, from.1 + 12.0);
+            self.draw();
+            self.app.pointer_motion(to.0, to.1);
+            self.draw();
+            self.snapshot("drag.png");
+            self.app.button(to.0, to.1, BTN_LEFT, false, m);
+            self.app.set_mods(Mods::default());
+            self.draw();
+        }
+
         fn wait_jobs(&mut self) {
             let deadline = Instant::now() + Duration::from_secs(5);
             while self.app.jobs_running > 0 && Instant::now() < deadline {
@@ -3384,6 +4364,158 @@ mod tests {
         }
     }
 
+    /// Keeps tests away from the user's config, data, runtime and cache folders.
+    fn isolate_env(root: &Path) {
+        std::env::set_var("XDG_DATA_HOME", root.join("data"));
+        std::env::set_var("XDG_RUNTIME_DIR", root);
+        std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+        std::env::set_var("XDG_CACHE_HOME", root.join("cache"));
+    }
+
+    fn harness(dir: &Path) -> Harness {
+        let ev: EventLoop<App> = EventLoop::try_new().unwrap();
+        let (tx, rx) = channel::channel::<OpMsg>();
+        ev.handle()
+            .insert_source(rx, |e, _, app: &mut App| {
+                if let channel::Event::Msg(m) = e {
+                    app.on_op(m);
+                }
+            })
+            .unwrap();
+        let mut app = App::new(dir.to_path_buf(), tx);
+        app.w = 980.0;
+        app.h = 600.0;
+        let mut h = Harness {
+            app,
+            fonts: Fonts::load().unwrap(),
+            px: Vec::new(),
+            ev,
+        };
+        h.draw();
+        h
+    }
+
+    #[test]
+    fn drag_drop_search_info_and_pins() {
+        let _env = fsops::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("okay-files-dnd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("home");
+        fs::create_dir_all(dir.join("Inbox")).unwrap();
+        fs::create_dir_all(dir.join("Archive/deep")).unwrap();
+        fs::write(dir.join("a.txt"), b"alpha").unwrap();
+        fs::write(dir.join("b.txt"), b"beta").unwrap();
+        fs::write(dir.join("Archive/deep/a-note.txt"), b"note").unwrap();
+        // A real 64x32 PNG for the thumbnailer.
+        {
+            let f = fs::File::create(dir.join("pic.png")).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), 64, 32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let px: Vec<u8> = (0..64 * 32)
+                .flat_map(|i| [(i % 64 * 4) as u8, 120, 200, 255])
+                .collect();
+            enc.write_header().unwrap().write_image_data(&px).unwrap();
+        }
+        isolate_env(&root);
+        let dir = fs::canonicalize(&dir).unwrap();
+        let mut h = harness(&dir);
+        h.app.view = ViewMode::Grid;
+
+        // Thumbnails are generated in the background and cached FreeDesktop-style.
+        h.pump_until("thumbnail", |app| {
+            app.items()
+                .iter()
+                .find(|e| e.name == "pic.png")
+                .is_some_and(|e| app.thumbs.get(e).is_some())
+        });
+        let uri = format!("file://{}", fsops::percent_encode_path(&dir.join("pic.png")));
+        let cached = root
+            .join("cache/thumbnails/large")
+            .join(format!("{}.png", crate::thumbs::md5_hex(uri.as_bytes())));
+        assert!(cached.exists(), "thumbnail not written to the shared cache");
+        h.snapshot("thumbs.png");
+
+        // Drag a.txt onto the Inbox folder: move.
+        let (from, to) = (h.center_of("a.txt"), h.center_of("Inbox"));
+        h.drag(from, to, Mods::default());
+        h.wait_jobs();
+        assert!(dir.join("Inbox/a.txt").exists() && !dir.join("a.txt").exists());
+
+        // Ctrl-drag b.txt onto Archive: copy.
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let (from, to) = (h.center_of("b.txt"), h.center_of("Archive"));
+        h.drag(from, to, ctrl);
+        h.wait_jobs();
+        assert!(dir.join("Archive/b.txt").exists() && dir.join("b.txt").exists());
+
+        // Drop onto a breadcrumb: from Inbox back to the home folder.
+        h.app.navigate(dir.join("Inbox"));
+        h.draw();
+        let crumb = h.hit_center(&Hit::Crumb(dir.clone()));
+        let from = h.center_of("a.txt");
+        h.drag(from, crumb, Mods::default());
+        h.wait_jobs();
+        assert!(dir.join("a.txt").exists() && !dir.join("Inbox/a.txt").exists());
+
+        // Drop onto the Trash in the sidebar.
+        h.app.navigate(dir.clone());
+        h.draw();
+        let trash_idx = h
+            .app
+            .places
+            .iter()
+            .position(|p| p.path == fsops::trash_files_dir())
+            .unwrap();
+        let trash = h.hit_center(&Hit::Place(trash_idx));
+        let from = h.center_of("b.txt");
+        h.drag(from, trash, Mods::default());
+        h.wait_jobs();
+        assert!(!dir.join("b.txt").exists());
+        assert!(fsops::trash_files_dir().join("b.txt").exists());
+
+        // Pinned folders show up in Favorites and persist in the prefs.
+        h.app.perform(Action::Pin(dir.join("Archive")));
+        assert!(h.app.places.iter().any(|p| p.pinned && p.label == "Archive"));
+        let prefs = fs::read_to_string(App::prefs_path()).unwrap();
+        assert!(prefs.contains(&format!("pinned = \"{}\"", dir.join("Archive").display())));
+        h.app.perform(Action::Unpin(dir.join("Archive")));
+        assert!(!h.app.places.iter().any(|p| p.pinned));
+
+        // Search: this folder only, then including subfolders.
+        h.key(k::KEY_f, "f", ctrl);
+        h.typ("note");
+        assert!(h.app.visible.is_empty());
+        let scope = h.hit_center(&Hit::Scope(true));
+        h.click(scope.0, scope.1, BTN_LEFT, Mods::default());
+        h.pump_until("recursive search", |app| !app.searching);
+        assert_eq!(h.app.visible.len(), 1);
+        assert_eq!(h.app.entry(0).name, "a-note.txt");
+        h.snapshot("search.png");
+        h.key(k::KEY_Escape, "", Mods::default());
+        h.key(k::KEY_Escape, "", Mods::default());
+        assert!(h.app.found.is_none());
+
+        // Info panel: slides in, shows exact size and image dimensions.
+        h.key(k::KEY_i, "i", ctrl);
+        std::thread::sleep(INFO_ANIM + Duration::from_millis(30));
+        h.draw();
+        assert!(h.app.info_t >= 1.0 && h.app.info_w() > 0.0);
+        let (x, y) = h.center_of("pic.png");
+        h.click(x, y, BTN_LEFT, Mods::default());
+        let info = h.app.info.as_ref().expect("info for pic.png");
+        assert_eq!(info.path, dir.join("pic.png"));
+        assert!(info.rows.iter().any(|(k, v)| *k == "MIME type" && v == "image/png"));
+        h.snapshot("info.png");
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn finder_workflow() {
         let _env = fsops::tests::ENV_LOCK
@@ -3396,8 +4528,7 @@ mod tests {
         fs::write(dir.join("report.pdf"), b"%PDF").unwrap();
         fs::write(dir.join("photo.png"), b"png").unwrap();
         fs::write(dir.join(".secret"), b"x").unwrap();
-        std::env::set_var("XDG_DATA_HOME", root.join("data"));
-        std::env::set_var("XDG_RUNTIME_DIR", &root);
+        isolate_env(&root);
 
         let ev: EventLoop<App> = EventLoop::try_new().unwrap();
         let (tx, rx) = channel::channel::<OpMsg>();

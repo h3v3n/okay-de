@@ -108,37 +108,273 @@ fn classify(name: &str, is_dir: bool, executable: bool) -> (FileKind, String) {
     }
 }
 
+/// Builds the listing entry for `path` (`None` if it vanished in the meantime).
+pub fn entry_for(path: PathBuf, name: String) -> Option<Entry> {
+    let lmeta = fs::symlink_metadata(&path).ok()?;
+    let is_link = lmeta.file_type().is_symlink();
+    // Follow symlinks for type/size, but keep broken links visible.
+    let meta = if is_link {
+        fs::metadata(&path).unwrap_or(lmeta)
+    } else {
+        lmeta
+    };
+    let is_dir = meta.is_dir();
+    let executable = !is_dir && meta.permissions().mode() & 0o111 != 0;
+    let (kind, kind_label) = classify(&name, is_dir, executable);
+    Some(Entry {
+        name,
+        path,
+        is_dir,
+        is_link,
+        size: if is_dir { 0 } else { meta.len() },
+        mtime: meta.mtime(),
+        kind,
+        kind_label,
+    })
+}
+
 pub fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     for item in fs::read_dir(dir)? {
         let Ok(item) = item else { continue };
-        let path = item.path();
         let name = item.file_name().to_string_lossy().into_owned();
-        let Ok(lmeta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let is_link = lmeta.file_type().is_symlink();
-        // Follow symlinks for type/size, but keep broken links visible.
-        let meta = if is_link {
-            fs::metadata(&path).unwrap_or(lmeta)
-        } else {
-            lmeta
-        };
-        let is_dir = meta.is_dir();
-        let executable = !is_dir && meta.permissions().mode() & 0o111 != 0;
-        let (kind, kind_label) = classify(&name, is_dir, executable);
-        out.push(Entry {
-            name,
-            path,
-            is_dir,
-            is_link,
-            size: if is_dir { 0 } else { meta.len() },
-            mtime: meta.mtime(),
-            kind,
-            kind_label,
-        });
+        if let Some(e) = entry_for(item.path(), name) {
+            out.push(e);
+        }
     }
     Ok(out)
+}
+
+/// Recursive name search below `root` (breadth-first, stays on one filesystem, never
+/// follows directory symlinks). `emit` receives batches of matches and returns `false`
+/// to cancel the walk.
+pub fn search_tree(
+    root: &Path,
+    needle: &str,
+    show_hidden: bool,
+    limit: usize,
+    mut emit: impl FnMut(Vec<Entry>) -> bool,
+) {
+    let needle = needle.to_lowercase();
+    let root_dev = device_of(root);
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    let mut batch = Vec::new();
+    let mut found = 0usize;
+    let mut last_emit = std::time::Instant::now();
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for item in rd.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let path = item.path();
+            let is_real_dir = item.file_type().is_ok_and(|t| t.is_dir());
+            if is_real_dir && depth < 24 && device_of(&path) == root_dev {
+                queue.push_back((path.clone(), depth + 1));
+            }
+            if name.to_lowercase().contains(&needle) {
+                if let Some(e) = entry_for(path, name) {
+                    batch.push(e);
+                    found += 1;
+                }
+            }
+            if found >= limit {
+                emit(std::mem::take(&mut batch));
+                return;
+            }
+        }
+        if !batch.is_empty() && (batch.len() >= 200 || last_emit.elapsed().as_millis() > 120) {
+            if !emit(std::mem::take(&mut batch)) {
+                return;
+            }
+            last_emit = std::time::Instant::now();
+        } else if batch.is_empty() && !emit(Vec::new()) {
+            return;
+        }
+    }
+    emit(batch);
+}
+
+/// Total size and item count of a folder tree (symlinks counted, never followed).
+/// `keep_going` is polled regularly so the walk can be cancelled.
+pub fn tree_size(root: &Path, keep_going: impl Fn() -> bool) -> Option<(u64, u64)> {
+    let mut bytes = 0u64;
+    let mut items = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if !keep_going() {
+            return None;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for item in rd.flatten() {
+            let Ok(meta) = item.metadata() else { continue };
+            items += 1;
+            if meta.is_dir() {
+                stack.push(item.path());
+            } else {
+                bytes += meta.len();
+            }
+        }
+    }
+    Some((bytes, items))
+}
+
+/// MIME type from the extension, falling back to a few magic numbers.
+pub fn mime_type(path: &Path, is_dir: bool) -> String {
+    if is_dir {
+        return "inode/directory".to_string();
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let by_ext = match extension_of(&name).as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "ico" => "image/vnd.microsoft.icon",
+        "heic" => "image/heic",
+        "avif" => "image/avif",
+        "psd" => "image/vnd.adobe.photoshop",
+        "xcf" => "image/x-xcf",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/x-wav",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "nfo" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "toml" => "application/toml",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/yaml",
+        "csv" => "text/csv",
+        "ini" | "conf" | "cfg" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" => "text/javascript",
+        "ts" => "text/x-typescript",
+        "rs" => "text/rust",
+        "c" | "h" => "text/x-csrc",
+        "cpp" | "hpp" | "cc" => "text/x-c++src",
+        "py" => "text/x-python",
+        "sh" | "bash" | "zsh" => "application/x-shellscript",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" | "tgz" => "application/gzip",
+        "xz" => "application/x-xz",
+        "bz2" => "application/x-bzip2",
+        "zst" => "application/zstd",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "deb" => "application/vnd.debian.binary-package",
+        "rpm" => "application/x-rpm",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "iso" => "application/x-cd-image",
+        "desktop" => "application/x-desktop",
+        "appimage" => "application/vnd.appimage",
+        _ => "",
+    };
+    if !by_ext.is_empty() {
+        return by_ext.to_string();
+    }
+    let mut head = [0u8; 64];
+    let n = fs::File::open(path)
+        .and_then(|mut f| io::Read::read(&mut f, &mut head))
+        .unwrap_or(0);
+    let head = &head[..n];
+    let magic = if head.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if head.starts_with(b"%PDF") {
+        "application/pdf"
+    } else if head.starts_with(b"\x7fELF") {
+        "application/x-executable"
+    } else if head.starts_with(b"PK\x03\x04") {
+        "application/zip"
+    } else if head.starts_with(b"#!") {
+        "application/x-shellscript"
+    } else if n == 0 {
+        "application/x-zerosize"
+    } else if std::str::from_utf8(head).is_ok() || head.iter().all(|b| b.is_ascii()) {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    };
+    magic.to_string()
+}
+
+/// `rwxr-xr-x (755)`-style permission summary.
+pub fn permissions_label(mode: u32) -> String {
+    let bits = [
+        (0o400, 'r'),
+        (0o200, 'w'),
+        (0o100, 'x'),
+        (0o040, 'r'),
+        (0o020, 'w'),
+        (0o010, 'x'),
+        (0o004, 'r'),
+        (0o002, 'w'),
+        (0o001, 'x'),
+    ];
+    let s: String = bits
+        .iter()
+        .map(|&(b, c)| if mode & b != 0 { c } else { '-' })
+        .collect();
+    format!("{s} ({:o})", mode & 0o7777)
+}
+
+/// Login name for `uid` (numeric fallback).
+pub fn user_name(uid: u32) -> String {
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: all pointers reference live, correctly sized buffers owned by this frame.
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut out) };
+    if rc == 0 && !out.is_null() && !pwd.pw_name.is_null() {
+        // SAFETY: getpwuid_r succeeded, so pw_name is a NUL-terminated string inside `buf`.
+        unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        uid.to_string()
+    }
+}
+
+/// Group name for `gid` (numeric fallback).
+pub fn group_name(gid: u32) -> String {
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut out: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: all pointers reference live, correctly sized buffers owned by this frame.
+    let rc = unsafe { libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr(), buf.len(), &mut out) };
+    if rc == 0 && !out.is_null() && !grp.gr_name.is_null() {
+        // SAFETY: getgrgid_r succeeded, so gr_name is a NUL-terminated string inside `buf`.
+        unsafe { std::ffi::CStr::from_ptr(grp.gr_name) }
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        gid.to_string()
+    }
 }
 
 /// Case-insensitive "natural" ordering (`file2` < `file10`).
@@ -184,6 +420,19 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 // ============================================================================
 // Formatting
 // ============================================================================
+
+/// `1,234,567 bytes` (Finder's exact size in Get Info).
+pub fn format_bytes_exact(bytes: u64) -> String {
+    let digits = bytes.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    format!("{out} {}", if bytes == 1 { "byte" } else { "bytes" })
+}
 
 /// Decimal (SI) sizes, as shown by Finder.
 pub fn format_size(bytes: u64) -> String {
@@ -526,7 +775,7 @@ pub fn trash_files_dir() -> PathBuf {
     home_trash().join("files")
 }
 
-fn percent_encode_path(path: &Path) -> String {
+pub fn percent_encode_path(path: &Path) -> String {
     let mut out = String::new();
     for &b in path.as_os_str().as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
@@ -674,6 +923,26 @@ fn info_file_for(trashed: &Path) -> Option<PathBuf> {
 
 pub fn is_in_trash(path: &Path) -> bool {
     path.parent() == Some(trash_files_dir().as_path())
+}
+
+/// Places whose contents affect the sidebar: the home Trash and the usual mount roots.
+pub fn watched_places() -> Vec<PathBuf> {
+    let trash = trash_files_dir();
+    let _ = fs::create_dir_all(&trash);
+    let mut out = vec![trash];
+    let user = std::env::var("USER").unwrap_or_default();
+    if !user.is_empty() {
+        out.push(Path::new("/run/media").join(user));
+    }
+    out.extend(["/run/media", "/media", "/mnt"].map(PathBuf::from));
+    out.into_iter().filter(|p| p.is_dir()).collect()
+}
+
+/// Drops the `.trashinfo` of an item that was dragged out of the Trash by hand.
+pub fn forget_trash_info(trashed: &Path) {
+    if let Some(info) = info_file_for(trashed) {
+        let _ = fs::remove_file(info);
+    }
 }
 
 /// Restores an item from the home trash to its original location; returns where it went.

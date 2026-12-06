@@ -325,6 +325,90 @@ impl<'a> Canvas<'a> {
         (0.5 - d * s).clamp(0.0, 1.0)
     }
 
+    /// Draws a premultiplied-ARGB image into the logical rect `(x, y, w, h)` with rounded
+    /// corners: area-averaged when shrinking, bilinear when enlarging.
+    #[allow(clippy::too_many_arguments)]
+    pub fn image(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, src: &[u32], sw: u32, sh: u32) {
+        if sw == 0 || sh == 0 || w <= 0.0 || h <= 0.0 || src.len() < (sw * sh) as usize {
+            return;
+        }
+        let s = self.s;
+        let px0 = ((x * s).floor() as i32).max(self.clip.0);
+        let py0 = ((y * s).floor() as i32).max(self.clip.1);
+        let px1 = (((x + w) * s).ceil() as i32).min(self.clip.2);
+        let py1 = (((y + h) * s).ceil() as i32).min(self.clip.3);
+        if px0 >= px1 || py0 >= py1 {
+            return;
+        }
+        let fx = sw as f32 / (w * s);
+        let fy = sh as f32 / (h * s);
+        let stride = self.w as usize;
+        let at = |ix: u32, iy: u32| src[(iy * sw + ix) as usize];
+        let chans = |p: u32| -> [f32; 4] {
+            [
+                (p >> 24) as f32,
+                ((p >> 16) & 0xFF) as f32,
+                ((p >> 8) & 0xFF) as f32,
+                (p & 0xFF) as f32,
+            ]
+        };
+        for py in py0..py1 {
+            let ly = (py as f32 + 0.5) / s;
+            let dy = py as f32 + 0.5 - y * s;
+            for px in px0..px1 {
+                let lx = (px as f32 + 0.5) / s;
+                let cov = Self::cov(s, sd_rrect(lx, ly, x, y, w, h, r));
+                if cov <= 0.0 {
+                    continue;
+                }
+                let dx = px as f32 + 0.5 - x * s;
+                let mut acc = [0.0f32; 4];
+                if fx > 1.0 || fy > 1.0 {
+                    // Box filter over the destination pixel's footprint.
+                    let sx0 = ((dx - 0.5) * fx).floor().clamp(0.0, sw as f32 - 1.0) as u32;
+                    let sx1 = (((dx + 0.5) * fx).ceil() as u32).clamp(sx0 + 1, sw);
+                    let sy0 = ((dy - 0.5) * fy).floor().clamp(0.0, sh as f32 - 1.0) as u32;
+                    let sy1 = (((dy + 0.5) * fy).ceil() as u32).clamp(sy0 + 1, sh);
+                    for iy in sy0..sy1 {
+                        for ix in sx0..sx1 {
+                            let c = chans(at(ix, iy));
+                            for k in 0..4 {
+                                acc[k] += c[k];
+                            }
+                        }
+                    }
+                    let n = ((sx1 - sx0) * (sy1 - sy0)) as f32;
+                    for v in &mut acc {
+                        *v /= n;
+                    }
+                } else {
+                    let sx = (dx * fx - 0.5).clamp(0.0, sw as f32 - 1.0);
+                    let sy = (dy * fy - 0.5).clamp(0.0, sh as f32 - 1.0);
+                    let (ix, iy) = (sx.floor() as u32, sy.floor() as u32);
+                    let (jx, jy) = ((ix + 1).min(sw - 1), (iy + 1).min(sh - 1));
+                    let (tx, ty) = (sx - ix as f32, sy - iy as f32);
+                    let (a, b, c, d) = (
+                        chans(at(ix, iy)),
+                        chans(at(jx, iy)),
+                        chans(at(ix, jy)),
+                        chans(at(jx, jy)),
+                    );
+                    for k in 0..4 {
+                        let top = a[k] + (b[k] - a[k]) * tx;
+                        let bot = c[k] + (d[k] - c[k]) * tx;
+                        acc[k] = top + (bot - top) * ty;
+                    }
+                }
+                let k = cov.min(1.0);
+                let sa = acc[0] * k / 255.0;
+                let dst = &mut self.px[py as usize * stride + px as usize];
+                let d = chans(*dst);
+                let mix = |i: usize| (acc[i] * k + d[i] * (1.0 - sa)).round().clamp(0.0, 255.0) as u32;
+                *dst = mix(0) << 24 | mix(1) << 16 | mix(2) << 8 | mix(3);
+            }
+        }
+    }
+
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgba) {
         let s = self.s;
         // Hard edges snapped to device pixels (crisp separators).

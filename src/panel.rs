@@ -46,30 +46,29 @@ pub const ACCENT_PRESETS: [(&str, [u8; 3], [f32; 4]); 6] = [
     ("Crimson", [235, 111, 146], [0.922, 0.435, 0.573, 1.0]),
 ];
 
-/// Visual appearance mode for OKay DE surfaces (live-switchable in System Settings).
+/// Surface material for OKay DE chrome (live-switchable in System Settings → Appearance).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppearanceMode {
-    /// Material 3 Expressive (M3E): opaque/tonal `surfaceContainer`, clear `outlineVariant`,
-    /// soft SDF drop shadows, and vibrant color accents.
-    Material3Expressive,
     /// Glass / Blur: translucent surfaces with Dual-Kawase blur, anti-banding noise grain,
     /// and a subtle 1px bright edge on Dock, Top Bar, and system windows.
     GlassBlur,
+    /// Reduce Transparency: the same macOS look on opaque surfaces with a hairline edge and
+    /// soft SDF drop shadows instead of the blurred backdrop.
+    Solid,
 }
 
 impl AppearanceMode {
     pub fn as_config_str(self) -> &'static str {
         match self {
-            Self::Material3Expressive => "material3_expressive",
             Self::GlassBlur => "glass_blur",
+            Self::Solid => "solid",
         }
     }
 
+    /// Parses `appearance_mode`; retired styles (e.g. Material 3 Expressive) fall back to Glass.
     pub fn from_str(val: &str) -> Self {
         match val.trim().to_ascii_lowercase().as_str() {
-            "m3e" | "m3_expressive" | "material3_expressive" | "expressive" => {
-                Self::Material3Expressive
-            }
+            "solid" | "opaque" | "reduce_transparency" => Self::Solid,
             _ => Self::GlassBlur,
         }
     }
@@ -82,7 +81,6 @@ pub struct MaterialPalette {
     pub surface_container: [u8; 3],
     pub outline: [u8; 3],
     pub outline_variant: [u8; 3],
-    pub expressive: bool,
     pub appearance_mode: AppearanceMode,
     pub light_mode: bool,
 }
@@ -95,7 +93,6 @@ impl Default for MaterialPalette {
             surface_container: [32, 35, 48],
             outline: [76, 86, 112],
             outline_variant: [88, 98, 128],
-            expressive: false,
             appearance_mode: AppearanceMode::GlassBlur,
             light_mode: false,
         }
@@ -434,7 +431,6 @@ pub struct PanelState {
     pub audio_overamp: bool,
     pub accent_preset: usize,
     pub dynamic_accent: bool,
-    pub m3_expressive: bool,
     pub appearance_mode: AppearanceMode,
     pub light_mode: bool,
     /// Desktop wallpaper: a built-in key (`aurora`, `dune`, ...), `custom` or empty (auto).
@@ -514,7 +510,6 @@ impl Default for PanelState {
             audio_overamp: false,
             accent_preset: 1,
             dynamic_accent: false,
-            m3_expressive: false,
             appearance_mode: AppearanceMode::GlassBlur,
             light_mode: false,
             wallpaper: String::new(),
@@ -627,29 +622,16 @@ impl PanelState {
         ]
     }
 
-    /// Computes the cohesive Material You / M3 Expressive tonal palette from the active accent.
+    /// Computes the cohesive, subtly accent-tinted surface palette from the active accent.
     pub fn material_palette(&self) -> MaterialPalette {
-        let raw_accent = self.accent_rgb();
-        let is_m3e = self.appearance_mode == AppearanceMode::Material3Expressive;
-        let accent = if is_m3e {
-            // Boost vibrancy slightly in Material 3 Expressive mode
-            let max_c = raw_accent[0].max(raw_accent[1]).max(raw_accent[2]).max(1) as f32;
-            let boost = (245.0 / max_c).clamp(1.0, 1.18);
-            [
-                ((raw_accent[0] as f32 * boost).round().clamp(0.0, 255.0)) as u8,
-                ((raw_accent[1] as f32 * boost).round().clamp(0.0, 255.0)) as u8,
-                ((raw_accent[2] as f32 * boost).round().clamp(0.0, 255.0)) as u8,
-            ]
-        } else {
-            raw_accent
-        };
+        let accent = self.accent_rgb();
         let mix = |base: u8, tint: u8, t: f32| -> u8 {
             ((base as f32 * (1.0 - t) + tint as f32 * t).round().clamp(0.0, 255.0)) as u8
         };
-        let t_surf = if is_m3e { 0.14 } else { 0.07 };
-        let t_cont = if is_m3e { 0.22 } else { 0.12 };
-        let t_out = if is_m3e { 0.44 } else { 0.24 };
-        let t_out_var = if is_m3e { 0.36 } else { 0.18 };
+        let t_surf = 0.07;
+        let t_cont = 0.12;
+        let t_out = 0.24;
+        let t_out_var = 0.18;
 
         let (base_surf, base_cont, base_out, base_out_var) = if self.light_mode {
             ([242, 245, 252], [232, 237, 248], [130, 140, 166], [176, 186, 210])
@@ -679,7 +661,6 @@ impl PanelState {
                 mix(base_out_var[1], accent[1], t_out_var),
                 mix(base_out_var[2], accent[2], t_out_var),
             ],
-            expressive: is_m3e,
             appearance_mode: self.appearance_mode,
             light_mode: self.light_mode,
         }
@@ -799,17 +780,7 @@ impl PanelState {
                         }
                     }
                     "dynamic_accent" => self.dynamic_accent = val == "true",
-                    "m3_expressive" => {
-                        self.m3_expressive = val == "true";
-                        if self.m3_expressive {
-                            self.appearance_mode = AppearanceMode::Material3Expressive;
-                        }
-                    }
-                    "appearance_mode" => {
-                        self.appearance_mode = AppearanceMode::from_str(val);
-                        self.m3_expressive =
-                            self.appearance_mode == AppearanceMode::Material3Expressive;
-                    }
+                    "appearance_mode" => self.appearance_mode = AppearanceMode::from_str(val),
                     "light_mode" => self.light_mode = val == "true",
                     "wallpaper" => self.wallpaper = val.to_string(),
                     "window_gaps" => {
@@ -927,13 +898,12 @@ impl PanelState {
             let _ = fs::create_dir_all(parent);
         }
         let mut body = format!(
-            "# OKay DE Configuration\ndock_mode = {}\npanel_top = {}\nshow_workspaces = {}\naccent_preset = {}\ndynamic_accent = {}\nm3_expressive = {}\nwindow_gaps = {}\npointer_speed = {:.2}\nnatural_scroll = {}\nanimations_enabled = {}\nanimation_speed = {:.2}\nminimize_effect = \"{}\"\ndefault_terminal = \"{}\"\ndefault_browser = \"{}\"\ndefault_file_manager = \"{}\"\nxkb_layout = \"{}\"\n",
+            "# OKay DE Configuration\ndock_mode = {}\npanel_top = {}\nshow_workspaces = {}\naccent_preset = {}\ndynamic_accent = {}\nwindow_gaps = {}\npointer_speed = {:.2}\nnatural_scroll = {}\nanimations_enabled = {}\nanimation_speed = {:.2}\nminimize_effect = \"{}\"\ndefault_terminal = \"{}\"\ndefault_browser = \"{}\"\ndefault_file_manager = \"{}\"\nxkb_layout = \"{}\"\n",
             self.dock_mode,
             self.panel_top,
             self.show_workspaces,
             self.accent_preset,
             self.dynamic_accent,
-            self.m3_expressive,
             self.window_gaps,
             pointer_speed,
             natural_scroll,
@@ -1306,6 +1276,15 @@ pub fn execute_launcher_item(state: &mut OkayState, item: LauncherItem) {
                 .overlays
                 .push_notification("Configuration Reloaded", "Applied ~/.config/okay-de/config.toml");
         }
+    }
+}
+
+/// Pin / Unpin action for the Applications (App Launcher) Dock icon, offered on the OKay logo.
+fn applications_pin_action(panel: &PanelState) -> PinContextAction {
+    if panel.hidden_builtins.contains(&LauncherItem::Applications) {
+        PinContextAction::PinBuiltin(LauncherItem::Applications)
+    } else {
+        PinContextAction::UnpinBuiltin(LauncherItem::Applications)
     }
 }
 
@@ -1827,8 +1806,8 @@ pub fn render_panel_elements(
                 mb.fill_rect(0, 0, mb_w, mb_h, [0, 0, 0, 0]);
                 mb.fill_rect_blend(0, mb_h - 1, mb_w, 1, pal.border_edge());
             }
-            AppearanceMode::Material3Expressive => {
-                // Opaque/tonal surfaceContainer + clear outlineVariant bottom edge
+            AppearanceMode::Solid => {
+                // Reduce Transparency: opaque surfaceContainer + hairline outlineVariant bottom edge
                 mb.fill_rect(
                     0,
                     0,
@@ -1867,6 +1846,7 @@ pub fn render_panel_elements(
             .panel
             .hit_regions
             .push((logo_global, ClickTarget::ToggleLauncher));
+        state.panel.right_hit_regions.push((logo_global, applications_pin_action(&state.panel)));
         mx += logo_w + 10;
 
         // Focused App Name
@@ -3038,6 +3018,7 @@ pub fn render_panel_elements(
             .panel
             .hit_regions
             .push((start_global, ClickTarget::ToggleLauncher));
+        state.panel.right_hit_regions.push((start_global, applications_pin_action(&state.panel)));
         cursor_x += start_w + 10;
 
         if state.panel.show_workspaces {
@@ -3486,6 +3467,8 @@ pub fn render_panel_elements(
     if let Some((pos, ref pin_action)) = state.panel.pin_context_menu.clone() {
         if is_primary {
             let label = match pin_action {
+                PinContextAction::PinBuiltin(LauncherItem::Applications) => "Pin to Dock".to_string(),
+                PinContextAction::UnpinBuiltin(LauncherItem::Applications) => "Unpin from Dock".to_string(),
                 PinContextAction::PinApp(_) => "Keep in Dock".to_string(),
                 PinContextAction::PinBuiltin(item) => format!("Keep {} in Dock", item.label()),
                 PinContextAction::UnpinBuiltin(_) | PinContextAction::UnpinCustom(_) => {
@@ -4193,14 +4176,14 @@ impl Canvas {
     }
 
     /// Draws a surface panel styled according to the active `AppearanceMode`:
-    /// - `Material3Expressive`: opaque/tonal `surfaceContainer` with clear `outlineVariant` border.
+    /// - `Solid`: opaque `surfaceContainer` with a hairline `outlineVariant` border.
     /// - `GlassBlur`: translucent `surface` for standalone popups/tooltips without FBO backdrop.
     pub fn fill_glass_panel(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32) {
         self.fill_panel_impl(x, y, w, h, radius, false);
     }
 
     /// Draws a panel whose `GlassBlur` background is rendered by the GLSL FBO blur backdrop shader
-    /// (transparent interior in `GlassBlur`, opaque `surfaceContainer` + `outlineVariant` in `M3E`).
+    /// (transparent interior in `GlassBlur`, opaque `surfaceContainer` + `outlineVariant` in `Solid`).
     pub fn fill_frosted_backdrop_panel(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32) {
         self.fill_panel_impl(x, y, w, h, radius, true);
     }
@@ -4211,8 +4194,8 @@ impl Canvas {
         }
         let pal = active_m3_palette();
         match pal.appearance_mode {
-            AppearanceMode::Material3Expressive => {
-                // Opaque/tonal surfaceContainer body
+            AppearanceMode::Solid => {
+                // Opaque surfaceContainer body
                 if w > 2 && h > 2 {
                     self.fill_rounded_rect_aa(
                         x + 1,
@@ -4223,14 +4206,14 @@ impl Canvas {
                         [pal.surface_container[0], pal.surface_container[1], pal.surface_container[2], 250],
                     );
                 }
-                // Clear outlineVariant perimeter border
+                // Hairline outlineVariant perimeter border
                 self.stroke_rounded_rect_aa(
                     x,
                     y,
                     w,
                     h,
                     radius,
-                    [pal.outline_variant[0], pal.outline_variant[1], pal.outline_variant[2], 210],
+                    [pal.outline_variant[0], pal.outline_variant[1], pal.outline_variant[2], 150],
                 );
             }
             AppearanceMode::GlassBlur => {
@@ -4253,8 +4236,7 @@ impl Canvas {
         // Subtle 1px inner top highlight
         let inset = (radius / 2).max(4);
         if w > inset * 2 {
-            let hi_alpha = if pal.expressive { 42 } else { 24 };
-            self.fill_rect_blend(x + inset, y + 1, w - inset * 2, 1, [255, 255, 255, hi_alpha]);
+            self.fill_rect_blend(x + inset, y + 1, w - inset * 2, 1, [255, 255, 255, 24]);
         }
     }
 

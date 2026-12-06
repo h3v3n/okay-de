@@ -37,6 +37,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # okay-files: native Wayland client (xdg-shell window + ARGB wl_shm software rendering)
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop"] }
 xkbcommon = "0.8"
+# okay-files thumbnails (already in the lockfile through resvg)
+zune-jpeg = "0.4"
+image-webp = "0.2"
 
 [profile.release]
 opt-level = 3
