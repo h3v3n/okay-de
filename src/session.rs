@@ -17,6 +17,7 @@ pub const DESKTOP_NAME: &str = "OKayDE";
 /// Variables exported to the D-Bus / systemd user activation environment.
 const EXPORTED_VARS: &[&str] = &[
     "WAYLAND_DISPLAY",
+    "DISPLAY",
     "XDG_CURRENT_DESKTOP",
     "XDG_SESSION_TYPE",
     "XDG_SESSION_DESKTOP",

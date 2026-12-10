@@ -1,3 +1,4 @@
+use crate::window::WindowExt;
 use std::time::{Duration, Instant};
 
 use smithay::{
@@ -98,6 +99,9 @@ enum KeyAction {
 
 /// Processes any Smithay `InputEvent` (from libinput or Winit).
 pub fn process_input_event<I: InputBackend>(state: &mut OkayState, event: InputEvent<I>) {
+    if !matches!(event, InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }) {
+        crate::idle::notify_activity(state);
+    }
     match event {
         InputEvent::Keyboard { event } => handle_keyboard_event::<I>(state, event),
         InputEvent::PointerMotion { event } => handle_pointer_motion::<I>(state, event),
@@ -784,6 +788,7 @@ fn keyboard_owns(state: &OkayState, surface: &WlSurface) -> bool {
         .seat
         .get_keyboard()
         .and_then(|k| k.current_focus())
+        .and_then(|f| f.wl_surface_owned())
         .is_some_and(|f| root_surface(&f) == root_surface(surface))
 }
 
@@ -1003,7 +1008,7 @@ fn move_pointer_to(state: &mut OkayState, pos: Point<f64, Logical>, time_msec: u
                     }
                 }
 
-                let win_id = window.toplevel().map(|t| t.wl_surface().id());
+                let win_id = window.surface_id();
                 if let Some((_, tb_rect)) = state.window_titlebar_under(pos, win_id.as_ref()) {
                     state.overlays.snap_preview = Some(tb_rect);
                 } else {
@@ -1069,13 +1074,12 @@ fn move_pointer_to(state: &mut OkayState, pos: Point<f64, Logical>, time_msec: u
                     state.space.map_element(window.clone(), (new_x, new_y), false);
                 }
 
-                if let Some(toplevel) = window.toplevel() {
-                    toplevel.with_pending_state(|s| {
-                        s.states.set(xdg_toplevel::State::Resizing);
-                        s.size = Some(Size::from((new_w, new_h)));
-                    });
-                    toplevel.send_configure();
-                }
+                crate::window::configure_window(
+                    &window,
+                    Some(Size::from((new_w, new_h))),
+                    &[xdg_toplevel::State::Resizing],
+                    &[],
+                );
                 return;
             }
         }
@@ -1357,16 +1361,16 @@ fn handle_pointer_button<I: InputBackend>(state: &mut OkayState, event: I::Point
                 .elements()
                 .find(|w| {
                     state.workspaces.is_visible(w)
-                        && w.toplevel()
-                            .map(|t| t.wl_surface().id() == surface.id())
-                            .unwrap_or(false)
+                        && w.surface_id().is_some_and(|sid| sid == surface.id())
                 })
                 .cloned();
 
             if let Some(win) = matching_window {
                 state.focus_window(&win);
+            } else if crate::xwayland::is_override_redirect_surface(state, &surface) {
+                // X11 menus / popups: keep focus on their parent window.
             } else if let Some(keyboard) = state.seat.get_keyboard() {
-                keyboard.set_focus(state, Some(surface), serial);
+                keyboard.set_focus(state, Some(surface.into()), serial);
             }
         } else if button == 0x110 && state.window_under(pos).is_none() {
             crate::overlays::start_desktop_rubberband(state, pos);
@@ -1386,7 +1390,7 @@ fn handle_pointer_button<I: InputBackend>(state: &mut OkayState, event: I::Point
             match grab {
                 PointerGrabMode::Move { window, .. } => {
                     state.overlays.snap_preview = None;
-                    let win_id = window.toplevel().map(|t| t.wl_surface().id());
+                    let win_id = window.surface_id();
                     if let Some((target, _)) =
                         state.window_titlebar_under(state.pointer_location, win_id.as_ref())
                     {
@@ -1396,12 +1400,7 @@ fn handle_pointer_button<I: InputBackend>(state: &mut OkayState, event: I::Point
                     }
                 }
                 PointerGrabMode::Resize { window, .. } => {
-                    if let Some(toplevel) = window.toplevel() {
-                        toplevel.with_pending_state(|s| {
-                            s.states.unset(xdg_toplevel::State::Resizing);
-                        });
-                        toplevel.send_configure();
-                    }
+                    crate::window::configure_window(&window, None, &[], &[xdg_toplevel::State::Resizing]);
                 }
             }
             return;

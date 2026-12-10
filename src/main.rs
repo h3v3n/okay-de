@@ -1,9 +1,11 @@
 mod adshield;
+mod activation;
 mod animation;
 mod auth;
 mod blur;
 mod desktop;
 mod icons;
+mod idle;
 mod input;
 mod overlays;
 mod panel;
@@ -22,7 +24,9 @@ mod settings;
 mod shell;
 mod state;
 mod system_backends;
+mod window;
 mod worker;
+mod xwayland;
 
 use std::{
     cell::RefCell,
@@ -236,7 +240,8 @@ fn init_wayland_loop() -> Result<
             }
         })?;
 
-    let state = OkayState::new(&display, event_loop.get_signal(), socket_name);
+    let mut state = OkayState::new(&display, event_loop.get_signal(), socket_name);
+    crate::idle::init(&mut state, event_loop.handle());
     crate::cursors::ensure_builtin_pack_installed();
     crate::cursors::apply_prefs(&state.panel, true);
 
@@ -272,6 +277,8 @@ fn run_winit() -> Result<(), Box<dyn std::error::Error>> {
     let (mut event_loop, mut display, mut state) = init_wayland_loop()?;
     std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
     init_winit_dmabuf_global(&mut state, backend.renderer());
+    // Own XWayland on a fresh display number: safe nested, never touches the host's X server.
+    crate::xwayland::start(&event_loop.handle(), &mut state);
     crate::session::start_session_services(true);
     state.spawn_autostart();
 
@@ -431,6 +438,8 @@ fn run_winit() -> Result<(), Box<dyn std::error::Error>> {
         }
         display.dispatch_clients(&mut state)?;
         display.flush_clients()?;
+        crate::xwayland::sync_x11_geometry(&mut state);
+        crate::idle::update(&mut state);
         state.space.refresh();
         state.popups.cleanup();
     }
@@ -477,6 +486,8 @@ struct DrmDeviceData {
 fn run_drm() -> Result<(), Box<dyn std::error::Error>> {
     let (mut event_loop, mut display, mut state) = init_wayland_loop()?;
     std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
+    // Before the session services, so DISPLAY is exported to D-Bus/systemd with WAYLAND_DISPLAY.
+    crate::xwayland::start(&event_loop.handle(), &mut state);
     crate::session::start_session_services(false);
     // org.freedesktop.Notifications - DRM only, a nested compositor must not take the host's.
     state.overlays.notify_out = crate::notifications::start(&event_loop.handle());
@@ -757,6 +768,8 @@ fn run_drm() -> Result<(), Box<dyn std::error::Error>> {
 
         display.dispatch_clients(&mut state)?;
         display.flush_clients()?;
+        crate::xwayland::sync_x11_geometry(&mut state);
+        crate::idle::update(&mut state);
         state.space.refresh();
         state.popups.cleanup();
     }

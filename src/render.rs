@@ -1,3 +1,4 @@
+use crate::window::WindowExt;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -26,7 +27,7 @@ use smithay::{
     desktop::{layer_map_for_output, utils::send_frames_surface_tree},
     input::pointer::{CursorImageAttributes, CursorImageStatus},
     output::Output,
-    reexports::wayland_server::{backend::ObjectId, Resource},
+    reexports::wayland_server::backend::ObjectId,
     render_elements,
     utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::{compositor::with_states, shell::wlr_layer::Layer},
@@ -121,6 +122,29 @@ pub fn collect_output_elements(
         elements.extend(crate::context_menu::render_elements(state, renderer, output, scale));
     }
 
+    // 0'''. X11 override-redirect windows (Steam/Wine menus, tooltips, combo boxes): above all
+    // windows and panels, at the position the client chose. Never over a lock screen.
+    if !state.ext_locked && !state.overlays.locked {
+        for x11 in state.x11_override_redirect.iter().rev() {
+            let Some(surface) = x11.wl_surface() else {
+                continue;
+            };
+            let geo = x11.geometry();
+            if !x11.is_mapped() || !geo.overlaps(output_geo) {
+                continue;
+            }
+            let loc = (geo.loc - output_geo.loc).to_physical_precise_round(scale);
+            elements.extend(render_elements_from_surface_tree::<_, OkayRenderElements>(
+                renderer,
+                &surface,
+                loc,
+                scale,
+                1.0,
+                Kind::Unspecified,
+            ));
+        }
+    }
+
     // 0a. ext_session_lock_v1: when locked, render ONLY the lock surface(s) + cursor (hide desktop & windows)
     if state.ext_locked {
         for (lock_out, lock_surf) in &state.ext_lock_surfaces {
@@ -183,8 +207,7 @@ pub fn collect_output_elements(
         if !state.workspaces.is_on_active_workspace(window) {
             continue;
         }
-        if let Some(toplevel) = window.toplevel() {
-            let id = toplevel.wl_surface().id();
+        if let Some(id) = window.surface_id() {
             if state.animations.is_animating_minimize(&id) {
                 bg_elements.extend(state.animations.render_minimize_effect(
                     &id,
@@ -201,7 +224,7 @@ pub fn collect_output_elements(
         .seat
         .get_keyboard()
         .and_then(|k| k.current_focus())
-        .map(|s| s.id());
+        .and_then(|s| s.id());
     let accent = state.panel.accent_rgb();
     let ws_slide_x = state.animations.workspace_slide_x.round() as i32;
 
@@ -216,7 +239,7 @@ pub fn collect_output_elements(
         if win_geo_check.size.w <= 0 || win_geo_check.size.h <= 0 {
             continue;
         }
-        let win_id = window.toplevel().map(|t| t.wl_surface().id());
+        let win_id = window.surface_id();
         if let Some(ref id) = win_id {
             if state.animations.is_animating_minimize(id) {
                 // Window is currently mid-Magic-Lamp funnel animation
@@ -249,7 +272,8 @@ pub fn collect_output_elements(
         let local_loc = win_loc - output_geo.loc + Point::from((ws_slide_x + move_dx, move_dy));
         let phys_loc: Point<i32, Physical> = local_loc.to_physical_precise_round(scale);
 
-        if state.workspaces.is_fullscreen(window) {
+        // Fullscreen windows and self-decorated X11 windows: client content only.
+        if state.workspaces.is_fullscreen(window) || window.client_decorated() {
             let win_elements: Vec<OkayRenderElements> =
                 window.render_elements(renderer, phys_loc, scale, alpha);
             bg_elements.extend(win_elements);
@@ -1267,6 +1291,14 @@ pub fn send_frame_callbacks(state: &OkayState, output: &Output) {
     for window in state.space.elements() {
         if state.workspaces.is_visible(window) {
             window.send_frame(output, time, Some(std::time::Duration::ZERO), |_, _| {
+                Some(output.clone())
+            });
+        }
+    }
+
+    for x11 in &state.x11_override_redirect {
+        if let Some(surface) = x11.wl_surface() {
+            send_frames_surface_tree(&surface, output, time, Some(std::time::Duration::ZERO), |_, _| {
                 Some(output.clone())
             });
         }

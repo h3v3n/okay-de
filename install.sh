@@ -205,7 +205,7 @@ install_pam_service() {
 check_runtime_deps() {
     [[ -n "$DESTDIR" ]] && return 0   # can't check a foreign root reliably
     local missing=() t
-    for t in wpctl nmcli bluetoothctl wl-copy grim rsvg-convert pkexec dbus-update-activation-environment; do
+    for t in wpctl nmcli bluetoothctl wl-copy grim rsvg-convert pkexec dbus-update-activation-environment Xwayland; do
         command -v "$t" >/dev/null 2>&1 || missing+=("$t")
     done
     if ((${#missing[@]})); then

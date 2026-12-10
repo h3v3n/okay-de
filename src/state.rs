@@ -1,3 +1,4 @@
+use crate::window::WindowExt;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
@@ -28,6 +29,8 @@ use smithay::{
         dmabuf::{DmabufGlobal, DmabufState},
         pointer_constraints::PointerConstraintsState,
         relative_pointer::RelativePointerManagerState,
+        xdg_activation::XdgActivationState,
+        xwayland_shell::XWaylandShellState,
         fractional_scale::{self, FractionalScaleManagerState},
         output::OutputManagerState,
         selection::{
@@ -204,8 +207,7 @@ impl WorkspaceManager {
     }
 
     pub fn is_on_active_workspace(&self, window: &Window) -> bool {
-        if let Some(toplevel) = window.toplevel() {
-            let id = toplevel.wl_surface().id();
+        if let Some(id) = window.surface_id() {
             return self.window_workspace(&id) == self.active;
         }
         true
@@ -213,41 +215,36 @@ impl WorkspaceManager {
 
     pub fn is_minimized(&self, window: &Window) -> bool {
         window
-            .toplevel()
-            .map(|t| self.minimized.contains(&t.wl_surface().id()))
+            .surface_id().map(|id| self.minimized.contains(&id))
             .unwrap_or(false)
     }
 
     pub fn is_fullscreen(&self, window: &Window) -> bool {
         window
-            .toplevel()
-            .map(|t| self.fullscreen.contains(&t.wl_surface().id()))
+            .surface_id().map(|id| self.fullscreen.contains(&id))
             .unwrap_or(false)
     }
 
     pub fn is_maximized(&self, window: &Window) -> bool {
         window
-            .toplevel()
-            .map(|t| self.maximized.contains(&t.wl_surface().id()))
+            .surface_id().map(|id| self.maximized.contains(&id))
             .unwrap_or(false)
     }
 
     pub fn is_shaded(&self, window: &Window) -> bool {
         window
-            .toplevel()
-            .map(|t| self.shaded.contains(&t.wl_surface().id()))
+            .surface_id().map(|id| self.shaded.contains(&id))
             .unwrap_or(false)
     }
 
     pub fn is_pinned(&self, window: &Window) -> bool {
         window
-            .toplevel()
-            .map(|t| self.always_on_top.contains(&t.wl_surface().id()))
+            .surface_id().map(|id| self.always_on_top.contains(&id))
             .unwrap_or(false)
     }
 
     pub fn is_hidden_in_stack(&self, window: &Window) -> bool {
-        let Some(id) = window.toplevel().map(|t| t.wl_surface().id()) else {
+        let Some(id) = window.surface_id() else {
             return false;
         };
         for stack in &self.window_stacks {
@@ -336,6 +333,24 @@ pub struct OkayState {
     pub relative_pointer_state: RelativePointerManagerState,
     #[allow(dead_code)]
     pub pointer_constraints_state: PointerConstraintsState,
+
+    /// idle-inhibit + ext-idle-notify (see `idle.rs`).
+    pub idle: crate::idle::IdleState,
+    /// xdg_activation_v1 (see `activation.rs`).
+    pub xdg_activation_state: XdgActivationState,
+
+    // XWayland (X11 apps, Steam, Proton) - see `xwayland.rs`
+    pub xwayland_shell_state: XWaylandShellState,
+    pub xwm: Option<smithay::xwayland::X11Wm>,
+    /// X11 display number (`DISPLAY=:N`) once XWayland is spawned.
+    pub xdisplay: Option<u32>,
+    /// Mapped X11 windows waiting for XWayland to associate their wl_surface.
+    pub x11_pending: Vec<smithay::xwayland::X11Surface>,
+    /// Unmanaged X11 windows (menus, tooltips) drawn above everything at their own position.
+    pub x11_override_redirect: Vec<smithay::xwayland::X11Surface>,
+    /// The clipboard currently offered to Wayland clients belongs to an X11 client.
+    pub clipboard_from_x11: bool,
+    pub loop_handle: Option<calloop::LoopHandle<'static, OkayState>>,
     pub ext_lock_surfaces: Vec<(Output, LockSurface)>,
     pub ext_locked: bool,
 
@@ -430,6 +445,9 @@ impl OkayState {
             FractionalScaleManagerState::new::<Self>(&display_handle);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
+        let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
+        let idle = crate::idle::IdleState::new(&display_handle);
+        let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
         let session_lock_state =
             SessionLockManagerState::new::<Self, _>(&display_handle, |_| true);
         crate::screencopy::init_screencopy_global(&display_handle);
@@ -484,6 +502,15 @@ impl OkayState {
             dmabuf_import_hook: None,
             relative_pointer_state,
             pointer_constraints_state,
+            xwayland_shell_state,
+            idle,
+            xdg_activation_state,
+            xwm: None,
+            xdisplay: None,
+            x11_pending: Vec::new(),
+            x11_override_redirect: Vec::new(),
+            clipboard_from_x11: false,
+            loop_handle: None,
             ext_lock_surfaces: Vec::new(),
             ext_locked: false,
             seat,
@@ -529,6 +556,11 @@ impl OkayState {
     /// Sets the compositor-owned Wayland clipboard selection so any Wayland app can paste it.
     pub fn set_compositor_clipboard(&mut self, text: String) {
         self.active_clipboard_text = text;
+        self.clipboard_from_x11 = false;
+        crate::xwayland::wayland_selection_changed(
+            self,
+            Some(vec!["text/plain;charset=utf-8".into(), "text/plain".into(), "UTF8_STRING".into()]),
+        );
         set_data_device_selection(
             &self.display_handle,
             &self.seat,
@@ -576,9 +608,7 @@ impl OkayState {
             .elements()
             .find(|w| {
                 self.workspaces.is_visible(w)
-                    && w.toplevel()
-                        .map(|t| t.wl_surface().id() == focused_surface.id())
-                        .unwrap_or(false)
+                    && w.surface_id() == focused_surface.wl_surface_owned().map(|s| s.id())
             })
             .cloned()
     }
@@ -586,15 +616,25 @@ impl OkayState {
     /// Focuses and raises a window, updating keyboard focus and the focus stack.
     pub fn focus_window(&mut self, window: &Window) {
         self.space.raise_element(window, true);
-        if let Some(toplevel) = window.toplevel() {
-            let surface = toplevel.wl_surface().clone();
-            let id = surface.id();
-            self.focus_stack.retain(|x| x != &id);
-            self.focus_stack.push(id);
+        let Some(surface) = window.root_surface() else {
+            return;
+        };
+        let id = surface.id();
+        self.focus_stack.retain(|x| x != &id);
+        self.focus_stack.push(id);
 
-            if let Some(keyboard) = self.seat.get_keyboard() {
-                keyboard.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
+        // X11 windows need X-side focus + stacking (handled by the X11Surface focus target).
+        let target = match window.x11_surface() {
+            Some(x11) => {
+                if let Some(xwm) = self.xwm.as_mut() {
+                    let _ = xwm.raise_window(x11);
+                }
+                crate::xwayland::KeyboardFocusTarget::X11(x11.clone())
             }
+            None => crate::xwayland::KeyboardFocusTarget::Wayland(surface),
+        };
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.set_focus(self, Some(target), SERIAL_COUNTER.next_serial());
         }
     }
 
@@ -639,9 +679,8 @@ impl OkayState {
     pub fn move_focused_to_workspace(&mut self, index: usize) {
         let target = index.clamp(1, self.workspaces.count);
         if let Some(win) = self.focused_window() {
-            if let Some(toplevel) = win.toplevel() {
-                self.workspaces
-                    .assign_window(toplevel.wl_surface().id(), target);
+            if let Some(id) = win.surface_id() {
+                self.workspaces.assign_window(id, target);
                 tracing::info!(workspace = target, "Moved focused window to workspace");
                 self.retile_workspace();
                 self.refocus_topmost_visible();
@@ -652,22 +691,78 @@ impl OkayState {
     /// Sends a close request to the currently focused window.
     pub fn close_focused_window(&mut self) {
         if let Some(win) = self.focused_window() {
-            if let Some(toplevel) = win.toplevel() {
-                tracing::debug!("Sending close request to focused toplevel");
-                toplevel.send_close();
-            }
+            tracing::debug!("Sending close request to focused window");
+            win.close();
         }
     }
 
     /// Toggles fullscreen state (`Super + F`) for the currently focused window.
     pub fn toggle_fullscreen_focused(&mut self) {
-        let Some(win) = self.focused_window() else {
+        if let Some(win) = self.focused_window() {
+            self.toggle_fullscreen_window(&win);
+        }
+    }
+
+    /// Starts an interactive move of `window` (client-initiated, e.g. X11 `_NET_WM_MOVERESIZE`).
+    pub fn begin_interactive_move(&mut self, window: &Window) {
+        if self.overlays.locked || self.workspaces.is_fullscreen(window) {
+            return;
+        }
+        self.unmaximize_if_needed(window);
+        if let Some(loc) = self.space.element_location(window) {
+            self.pointer_grab = Some(PointerGrabMode::Move {
+                window: window.clone(),
+                initial_pointer: self.pointer_location,
+                initial_window_loc: loc,
+            });
+        }
+    }
+
+    /// Starts an interactive resize of `window` along `edges`.
+    pub fn begin_interactive_resize(&mut self, window: &Window, edges: ResizeEdges) {
+        if self.overlays.locked || self.workspaces.is_fullscreen(window) {
+            return;
+        }
+        self.unmaximize_if_needed(window);
+        if let Some(loc) = self.space.element_location(window) {
+            self.pointer_grab = Some(PointerGrabMode::Resize {
+                window: window.clone(),
+                initial_pointer: self.pointer_location,
+                initial_window_loc: loc,
+                initial_size: window.geometry().size,
+                edges,
+            });
+        }
+    }
+
+    /// Drops every per-window record (workspace, focus stack, animations, grabs) for a window
+    /// that is gone (xdg toplevel destroyed / X11 window unmapped).
+    pub fn forget_window_id(&mut self, id: &ObjectId) {
+        self.unstack_window(id);
+        self.workspaces.remove_window(id);
+        self.focus_stack.retain(|x| x != id);
+        self.animations.windows.remove(id);
+        self.animations.taskbar_button_rects.remove(id);
+        crate::render::evict_window_cache(id);
+        if let Some(ref grab) = self.pointer_grab {
+            let grab_id = match grab {
+                PointerGrabMode::Move { window, .. } | PointerGrabMode::Resize { window, .. } => window.surface_id(),
+            };
+            if grab_id.as_ref() == Some(id) {
+                self.pointer_grab = None;
+            }
+        }
+        if self.last_titlebar_click.as_ref().is_some_and(|(lid, _)| lid == id) {
+            self.last_titlebar_click = None;
+        }
+    }
+
+    /// Toggles fullscreen for `win` (Super+F, xdg and X11 `_NET_WM_STATE_FULLSCREEN` requests).
+    pub fn toggle_fullscreen_window(&mut self, win: &Window) {
+        let win = win.clone();
+        let Some(id) = win.surface_id() else {
             return;
         };
-        let Some(toplevel) = win.toplevel().cloned() else {
-            return;
-        };
-        let id = toplevel.wl_surface().id();
         let output_geo = self
             .output_under_pointer()
             .and_then(|o| self.space.output_geometry(&o))
@@ -679,12 +774,8 @@ impl OkayState {
                 .saved_geometries
                 .remove(&id)
                 .unwrap_or_else(|| Rectangle::new((output_geo.loc.x + 80, output_geo.loc.y + 60).into(), (800, 600).into()));
-            self.space.map_element(win, restore.loc, true);
-            toplevel.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Fullscreen);
-                state.size = Some(restore.size);
-            });
-            toplevel.send_configure();
+            self.space.map_element(win.clone(), restore.loc, true);
+            crate::window::configure_window(&win, Some(restore.size), &[], &[xdg_toplevel::State::Fullscreen]);
             self.retile_workspace();
         } else {
             if let Some(loc) = self.space.element_location(&win) {
@@ -693,21 +784,16 @@ impl OkayState {
                     .insert(id.clone(), Rectangle::new(loc, win.geometry().size));
             }
             self.workspaces.fullscreen.insert(id);
-            self.space.map_element(win, output_geo.loc, true);
-            toplevel.with_pending_state(|state| {
-                state.states.set(xdg_toplevel::State::Fullscreen);
-                state.size = Some(output_geo.size);
-            });
-            toplevel.send_configure();
+            self.space.map_element(win.clone(), output_geo.loc, true);
+            crate::window::configure_window(&win, Some(output_geo.size), &[xdg_toplevel::State::Fullscreen], &[]);
         }
     }
 
     /// Toggles maximized state for `window` (used by titlebar `[+]` button and XDG requests).
     pub fn toggle_maximize_window(&mut self, window: &Window) {
-        let Some(toplevel) = window.toplevel().cloned() else {
+        let Some(id) = window.surface_id() else {
             return;
         };
-        let id = toplevel.wl_surface().id();
         let output_geo = self
             .output_under_pointer()
             .or_else(|| self.space.outputs().next().cloned())
@@ -731,11 +817,7 @@ impl OkayState {
                 restore.loc.y = min_y;
             }
             self.space.map_element(window.clone(), restore.loc, true);
-            toplevel.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Maximized);
-                state.size = Some(restore.size);
-            });
-            toplevel.send_configure();
+            crate::window::configure_window(window, Some(restore.size), &[], &[xdg_toplevel::State::Maximized]);
         } else {
             if let Some(loc) = self.space.element_location(window) {
                 self.workspaces
@@ -766,20 +848,15 @@ impl OkayState {
                 (output_geo.size.h - top_pad - bot_pad - TITLEBAR_HEIGHT).max(120),
             ));
             self.space.map_element(window.clone(), target_loc, true);
-            toplevel.with_pending_state(|state| {
-                state.states.set(xdg_toplevel::State::Maximized);
-                state.size = Some(target_size);
-            });
-            toplevel.send_configure();
+            crate::window::configure_window(window, Some(target_size), &[xdg_toplevel::State::Maximized], &[]);
         }
     }
 
     /// Toggles minimized state for `window` with **Magic Lamp (Genie)** or ScaleGlide animation!
     pub fn toggle_minimize_window(&mut self, window: &Window) {
-        let Some(toplevel) = window.toplevel() else {
+        let Some(id) = window.surface_id() else {
             return;
         };
-        let id = toplevel.wl_surface().id();
         let win_loc_opt = self.space.element_location(window);
         let output_geo = win_loc_opt
             .and_then(|loc| {
@@ -835,8 +912,7 @@ impl OkayState {
     /// Toggles Always-on-Top (`Super + A`) for the currently focused window.
     pub fn toggle_always_on_top_focused(&mut self) {
         if let Some(win) = self.focused_window() {
-            if let Some(toplevel) = win.toplevel() {
-                let id = toplevel.wl_surface().id();
+            if let Some(id) = win.surface_id() {
                 if !self.workspaces.always_on_top.remove(&id) {
                     self.workspaces.always_on_top.insert(id);
                     self.space.raise_element(&win, true);
@@ -937,14 +1013,10 @@ impl OkayState {
 
     /// Unmaximizes `window` cleanly if the user starts dragging or resizing it.
     pub fn unmaximize_if_needed(&mut self, window: &Window) {
-        if let Some(toplevel) = window.toplevel() {
-            let id = toplevel.wl_surface().id();
+        if let Some(id) = window.surface_id() {
             if self.workspaces.maximized.remove(&id) {
                 self.workspaces.saved_geometries.remove(&id);
-                toplevel.with_pending_state(|s| {
-                    s.states.unset(xdg_toplevel::State::Maximized);
-                });
-                toplevel.send_configure();
+                crate::window::configure_window(window, None, &[], &[xdg_toplevel::State::Maximized]);
             }
         }
     }
@@ -1011,10 +1083,9 @@ impl OkayState {
             self.toggle_maximize_window(window);
             return;
         }
-        let Some(toplevel) = window.toplevel().cloned() else {
+        let Some(id) = window.surface_id() else {
             return;
         };
-        let id = toplevel.wl_surface().id();
         self.workspaces.maximized.remove(&id);
         let output_geo = self
             .output_under_pointer()
@@ -1027,11 +1098,7 @@ impl OkayState {
             self.animations.on_window_moved(id, old_loc, rect.loc);
         }
         self.space.map_element(window.clone(), rect.loc, true);
-        toplevel.with_pending_state(|s| {
-            s.states.unset(xdg_toplevel::State::Maximized);
-            s.size = Some(rect.size);
-        });
-        toplevel.send_configure();
+        crate::window::configure_window(window, Some(rect.size), &[], &[xdg_toplevel::State::Maximized]);
     }
 
     /// Cycles layout mode (`Floating -> MasterStack -> Dwindle -> Floating`) (`Super + T`).
@@ -1053,11 +1120,8 @@ impl OkayState {
             .cloned()
             .collect();
         wins.sort_by_key(|w| {
-            w.toplevel()
-                .and_then(|t| {
-                    let id = t.wl_surface().id();
-                    self.workspaces.tile_order.iter().position(|x| x == &id)
-                })
+            w.surface_id()
+                .and_then(|id| self.workspaces.tile_order.iter().position(|x| x == &id))
                 .unwrap_or(usize::MAX)
         });
         wins
@@ -1105,21 +1169,16 @@ impl OkayState {
         if n == 1 {
             let win = &windows[0];
             if let Some(old_loc) = self.space.element_location(win) {
-                if let Some(t) = win.toplevel() {
+                if let Some(t_id) = win.surface_id() {
                     self.animations.on_window_moved(
-                        t.wl_surface().id(),
+                        t_id,
                         old_loc,
                         Point::from((area_x, area_y)),
                     );
                 }
             }
             self.space.map_element(win.clone(), (area_x, area_y), false);
-            if let Some(toplevel) = win.toplevel() {
-                toplevel.with_pending_state(|s| {
-                    s.size = Some((area_w, area_h).into());
-                });
-                toplevel.send_configure();
-            }
+            crate::window::configure_window(win, Some((area_w, area_h).into()), &[], &[]);
             return;
         }
 
@@ -1153,21 +1212,16 @@ impl OkayState {
                 };
 
                 if let Some(old_loc) = self.space.element_location(win) {
-                    if let Some(t) = win.toplevel() {
+                    if let Some(t_id) = win.surface_id() {
                         self.animations.on_window_moved(
-                            t.wl_surface().id(),
+                            t_id,
                             old_loc,
                             Point::from((wx, wy)),
                         );
                     }
                 }
                 self.space.map_element(win.clone(), (wx, wy), false);
-                if let Some(toplevel) = win.toplevel() {
-                    toplevel.with_pending_state(|s| {
-                        s.size = Some((ww.max(100), wh.max(80)).into());
-                    });
-                    toplevel.send_configure();
-                }
+                crate::window::configure_window(win, Some((ww.max(100), wh.max(80)).into()), &[], &[]);
             }
             return;
         }
@@ -1191,21 +1245,16 @@ impl OkayState {
             };
 
             if let Some(old_loc) = self.space.element_location(win) {
-                if let Some(t) = win.toplevel() {
+                if let Some(t_id) = win.surface_id() {
                     self.animations.on_window_moved(
-                        t.wl_surface().id(),
+                        t_id,
                         old_loc,
                         Point::from((wx, wy)),
                     );
                 }
             }
             self.space.map_element(win.clone(), (wx, wy), false);
-            if let Some(toplevel) = win.toplevel() {
-                toplevel.with_pending_state(|s| {
-                    s.size = Some((ww.max(100), wh.max(80)).into());
-                });
-                toplevel.send_configure();
-            }
+            crate::window::configure_window(win, Some((ww.max(100), wh.max(80)).into()), &[], &[]);
         }
     }
 
@@ -1219,13 +1268,11 @@ impl OkayState {
             .seat
             .get_keyboard()
             .and_then(|k| k.current_focus())
-            .map(|s| s.id());
+            .and_then(|s| s.id());
         let cur = focused_id
             .and_then(|fid| {
                 windows.iter().position(|w| {
-                    w.toplevel()
-                        .map(|t| t.wl_surface().id() == fid)
-                        .unwrap_or(false)
+                    w.surface_id().is_some_and(|sid| sid == fid)
                 })
             })
             .unwrap_or(0);
@@ -1246,13 +1293,11 @@ impl OkayState {
         let Some(focused) = self.focused_window() else {
             return;
         };
-        let Some(fid) = focused.toplevel().map(|t| t.wl_surface().id()) else {
+        let Some(fid) = focused.surface_id() else {
             return;
         };
         let Some(cur_vis) = windows.iter().position(|w| {
-            w.toplevel()
-                .map(|t| t.wl_surface().id() == fid)
-                .unwrap_or(false)
+            w.surface_id().is_some_and(|sid| sid == fid)
         }) else {
             return;
         };
@@ -1261,7 +1306,7 @@ impl OkayState {
         } else {
             (cur_vis + windows.len() - 1) % windows.len()
         };
-        let Some(oid) = windows[other_vis].toplevel().map(|t| t.wl_surface().id()) else {
+        let Some(oid) = windows[other_vis].surface_id() else {
             return;
         };
         if let (Some(a), Some(b)) = (
@@ -1309,7 +1354,7 @@ impl OkayState {
         let Some(win) = self.focused_window() else {
             return;
         };
-        let Some(toplevel) = win.toplevel() else {
+        let Some(id) = win.surface_id() else {
             return;
         };
         let output_geo = self
@@ -1332,7 +1377,6 @@ impl OkayState {
         let nx = output_geo.loc.x + (output_geo.size.w - win_geo.size.w) / 2;
         let ny = (output_geo.loc.y + top_pad + TITLEBAR_HEIGHT + (usable_h - win_geo.size.h - TITLEBAR_HEIGHT) / 2)
             .max(output_geo.loc.y + top_pad + TITLEBAR_HEIGHT);
-        let id = toplevel.wl_surface().id();
         self.workspaces.maximized.remove(&id);
         if let Some(old_loc) = self.space.element_location(&win) {
             self.animations
@@ -1352,13 +1396,14 @@ impl OkayState {
             }
             if let Some(win_loc) = self.space.element_location(window) {
                 let geo = window.geometry();
+                let tb = if window.client_decorated() { 0 } else { TITLEBAR_HEIGHT };
                 let x0 = win_loc.x + geo.loc.x;
-                let y0 = win_loc.y + geo.loc.y - TITLEBAR_HEIGHT;
-                let w = geo.size.w.max(120);
+                let y0 = win_loc.y + geo.loc.y - tb;
+                let w = if tb == 0 { geo.size.w } else { geo.size.w.max(120) };
                 let h = if self.workspaces.is_shaded(window) {
-                    TITLEBAR_HEIGHT
+                    tb
                 } else {
-                    geo.size.h + TITLEBAR_HEIGHT
+                    geo.size.h + tb
                 };
                 if px >= x0 && px < x0 + w && py >= y0 && py < y0 + h {
                     return Some(window.clone());
@@ -1391,6 +1436,10 @@ impl OkayState {
             if px >= tb_x && px < tb_x + tb_w && py >= win_loc.y + geo.loc.y && py < win_loc.y + geo.loc.y + geo.size.h {
                 return false;
             }
+            // Self-decorated X11 windows have no OKay titlebar (they still occlude, see above).
+            if window.client_decorated() {
+                continue;
+            }
 
             if px >= tb_x && px < tb_x + tb_w && py >= tb_y && py < tb_y + TITLEBAR_HEIGHT {
                 hit = Some((window.clone(), win_loc, Rectangle::new((tb_x, tb_y).into(), (tb_w, TITLEBAR_HEIGHT).into())));
@@ -1407,9 +1456,7 @@ impl OkayState {
 
         // Top-left macOS Traffic Light buttons: Close (#ff5f57), Minimize (#febc2e), Maximize (#28c840)
         if (6..=25).contains(&rel_x) {
-            if let Some(toplevel) = window.toplevel() {
-                toplevel.send_close();
-            }
+            window.close();
             return true;
         }
         if (28..=44).contains(&rel_x) {
@@ -1422,7 +1469,7 @@ impl OkayState {
         }
 
         // Stacked window tab pills & Unstack (`^`) button on titlebar
-        if let Some(win_id) = window.toplevel().map(|t| t.wl_surface().id()) {
+        if let Some(win_id) = window.surface_id() {
             if let Some((stack_idx, tabs, _active)) = self.stack_tabs_for(&win_id) {
                 let unstack_x = tb_rect.size.w - 30;
                 if rel_x >= unstack_x && rel_x <= tb_rect.size.w - 6 {
@@ -1440,7 +1487,7 @@ impl OkayState {
         }
 
         // Double-click titlebar -> Toggle Maximize / Restore
-        if let Some(win_id) = window.toplevel().map(|t| t.wl_surface().id()) {
+        if let Some(win_id) = window.surface_id() {
             let now = Instant::now();
             let is_double = self
                 .last_titlebar_click
@@ -1527,7 +1574,7 @@ impl OkayState {
                     let title = self
                         .space
                         .elements()
-                        .find(|w| w.toplevel().map(|t| t.wl_surface().id() == *tid).unwrap_or(false))
+                        .find(|w| w.surface_id().is_some_and(|sid| sid == *tid))
                         .map(crate::panel::window_title_str)
                         .unwrap_or_else(|| "Tab".to_string());
                     list.push((tid.clone(), title));
@@ -1551,8 +1598,8 @@ impl OkayState {
             if !self.workspaces.is_visible(window) || self.workspaces.is_fullscreen(window) {
                 continue;
             }
-            let wid = window.toplevel().map(|t| t.wl_surface().id());
-            if exclude.is_some() && wid.as_ref() == exclude {
+            let wid = window.surface_id();
+            if (exclude.is_some() && wid.as_ref() == exclude) || window.client_decorated() {
                 continue;
             }
             let Some(win_loc) = self.space.element_location(window) else {
@@ -1572,11 +1619,9 @@ impl OkayState {
 
     /// Groups `dragged` into `target`'s tabbed Window Stack, matching `target`'s geometry.
     pub fn stack_window_onto(&mut self, dragged: &Window, target: &Window) {
-        let (Some(d_top), Some(t_top)) = (dragged.toplevel(), target.toplevel()) else {
+        let (Some(d_id), Some(t_id)) = (dragged.surface_id(), target.surface_id()) else {
             return;
         };
-        let d_id = d_top.wl_surface().id();
-        let t_id = t_top.wl_surface().id();
         if d_id == t_id {
             return;
         }
@@ -1587,10 +1632,7 @@ impl OkayState {
         if let Some(t_loc) = self.space.element_location(target) {
             let t_size = target.geometry().size;
             self.space.map_element(dragged.clone(), t_loc, true);
-            d_top.with_pending_state(|s| {
-                s.size = Some(t_size);
-            });
-            d_top.send_configure();
+            crate::window::configure_window(dragged, Some(t_size), &[], &[]);
         }
 
         if let Some(stack) = self
@@ -1631,21 +1673,18 @@ impl OkayState {
             let old_win = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().map(|t| t.wl_surface().id() == oid).unwrap_or(false))
+                .find(|w| w.surface_id().is_some_and(|sid| sid == oid))
                 .cloned();
             let new_win = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().map(|t| t.wl_surface().id() == nid).unwrap_or(false))
+                .find(|w| w.surface_id().is_some_and(|sid| sid == nid))
                 .cloned();
             if let (Some(ow), Some(nw)) = (old_win, new_win) {
                 if let Some(loc) = self.space.element_location(&ow) {
                     let sz = ow.geometry().size;
                     self.space.map_element(nw.clone(), loc, true);
-                    if let Some(t) = nw.toplevel() {
-                        t.with_pending_state(|s| s.size = Some(sz));
-                        t.send_configure();
-                    }
+                    crate::window::configure_window(&nw, Some(sz), &[], &[]);
                 }
                 self.focus_window(&nw);
             }
@@ -1701,7 +1740,7 @@ impl OkayState {
 
         if let Some(win_clone) = hit {
             self.focus_window(&win_clone);
-            if let Some(id) = win_clone.toplevel().map(|t| t.wl_surface().id()) {
+            if let Some(id) = win_clone.surface_id() {
                 if is_right_click {
                     crate::context_menu::open_window_menu(self, Point::from((px, py)), id);
                 } else {
@@ -1738,21 +1777,17 @@ impl OkayState {
             return;
         }
         visible.sort_by_key(|w| {
-            w.toplevel()
-                .map(|t| t.wl_surface().id().protocol_id())
-                .unwrap_or(0)
+            w.surface_id().map(|id| id.protocol_id()).unwrap_or(0)
         });
         let focused_id = self
             .seat
             .get_keyboard()
             .and_then(|k| k.current_focus())
-            .map(|s| s.id());
+            .and_then(|s| s.id());
         let cur = focused_id
             .and_then(|fid| {
                 visible.iter().position(|w| {
-                    w.toplevel()
-                        .map(|t| t.wl_surface().id() == fid)
-                        .unwrap_or(false)
+                    w.surface_id().is_some_and(|sid| sid == fid)
                 })
             })
             .unwrap_or(0);
@@ -1769,6 +1804,13 @@ impl OkayState {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        // 0. X11 override-redirect menus/popups are drawn above everything (not when locked).
+        if !self.overlays.locked && !self.ext_locked {
+            if let Some(hit) = crate::xwayland::override_redirect_under(self, pos) {
+                return Some(hit);
+            }
+        }
+
         // 1. Check overlay / top layer-shell surfaces first
         for output in self.space.outputs() {
             let output_geo = self.space.output_geometry(output)?;
@@ -1881,7 +1923,7 @@ impl OkayState {
     }
 
     pub fn toggle_shade_window(&mut self, win: &Window) {
-        let Some(id) = win.toplevel().map(|t| t.wl_surface().id()) else {
+        let Some(id) = win.surface_id() else {
             return;
         };
         if self.workspaces.shaded.contains(&id) {

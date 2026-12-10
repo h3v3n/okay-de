@@ -1,3 +1,4 @@
+use crate::window::WindowExt;
 use std::{
     collections::HashMap,
     ffi::OsStr,
@@ -21,7 +22,7 @@ use smithay::{
     },
     desktop::Window,
     output::Output,
-    reexports::wayland_server::{backend::ObjectId, Resource},
+    reexports::wayland_server::backend::ObjectId,
     utils::{Logical, Physical, Point, Rectangle, Scale, Transform},
     wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
 };
@@ -1478,12 +1479,10 @@ pub fn run_click_target(state: &mut OkayState, target: ClickTarget) {
             if let Some(win) = state
                 .space
                 .elements()
-                .find(|w| w.toplevel().map(|t| t.wl_surface().id() == id).unwrap_or(false))
+                .find(|w| w.surface_id().is_some_and(|sid| sid == id))
                 .cloned()
             {
-                if let Some(toplevel) = win.toplevel() {
-                    toplevel.send_close();
-                }
+                win.close();
             }
         }
         ClickTarget::OpenTopMenu(menu, anchor_x, anchor_w) => {
@@ -1560,7 +1559,7 @@ pub fn run_click_target(state: &mut OkayState, target: ClickTarget) {
         ClickTarget::WinPin => state.toggle_always_on_top_focused(),
         ClickTarget::WinNextWs => {
             if let Some(win) = state.focused_window() {
-                if let Some(id) = win.toplevel().map(|t| t.wl_surface().id()) {
+                if let Some(id) = win.surface_id() {
                     let cur = state.workspaces.window_workspace(&id);
                     let next_ws = if cur >= state.workspaces.count { 1 } else { cur + 1 };
                     state.move_focused_to_workspace(next_ws);
@@ -1587,9 +1586,7 @@ pub fn run_click_target(state: &mut OkayState, target: ClickTarget) {
                 .space
                 .elements()
                 .find(|w| {
-                    w.toplevel()
-                        .map(|t| t.wl_surface().id() == win_id)
-                        .unwrap_or(false)
+                    w.surface_id().is_some_and(|sid| sid == win_id)
                 })
                 .cloned();
             if let Some(win) = found {
@@ -1763,18 +1760,8 @@ enum DockPin {
 
 /// Lower-cased Wayland `app_id` of a window (empty if the client never set one).
 pub(crate) fn window_app_id(window: &Window) -> String {
-    window
-        .toplevel()
-        .and_then(|t| {
-            with_states(t.wl_surface(), |states| {
-                states
-                    .data_map
-                    .get::<XdgToplevelSurfaceData>()
-                    .and_then(|d| d.lock().ok().and_then(|g| g.app_id.clone()))
-            })
-        })
-        .unwrap_or_default()
-        .to_lowercase()
+    // X11 windows report WM_CLASS (e.g. `steam`, `discord`).
+    window.app_id_string().to_lowercase()
 }
 
 /// Normalizes a command line or `app_id` to a comparable program key
@@ -1873,14 +1860,14 @@ pub fn render_panel_elements(
         .seat
         .get_keyboard()
         .and_then(|k| k.current_focus())
-        .map(|s| s.id());
+        .and_then(|s| s.id());
 
     let mut ws_windows: Vec<(Option<ObjectId>, String, bool, bool)> = state
         .space
         .elements()
         .filter(|w| state.workspaces.is_on_active_workspace(w))
         .map(|w| {
-            let id = w.toplevel().map(|t| t.wl_surface().id());
+            let id = w.surface_id();
             let is_min = state.workspaces.is_minimized(w);
             let is_focused = !is_min && id.as_ref() == focused_id.as_ref();
             let title = window_title_str(w);
@@ -1892,9 +1879,8 @@ pub fn render_panel_elements(
     let occupied_workspaces: Vec<bool> = (1..=9)
         .map(|ws| {
             state.space.elements().any(|w| {
-                w.toplevel()
-                    .map(|t| state.workspaces.window_workspace(&t.wl_surface().id()) == ws)
-                    .unwrap_or(false)
+                w.surface_id()
+                    .is_some_and(|id| state.workspaces.window_workspace(&id) == ws)
             })
         })
         .collect();
@@ -2417,7 +2403,7 @@ pub fn render_panel_elements(
             let tray_frame = if state.panel.tray_open {
                 let mut bg_rows: Vec<(String, String, Option<ObjectId>)> = Vec::new();
                 for win in state.space.elements() {
-                    if let Some(id) = win.toplevel().map(|t| t.wl_surface().id()) {
+                    if let Some(id) = win.surface_id() {
                         let title = window_title_str(win);
                         let status = if state.workspaces.is_minimized(win) {
                             "Minimized".to_string()
@@ -2537,7 +2523,7 @@ pub fn render_panel_elements(
             .space
             .elements()
             .filter_map(|w| {
-                let id = w.toplevel().map(|t| t.wl_surface().id())?;
+                let id = w.surface_id()?;
                 Some((id, window_app_id(w)))
             })
             .collect();
@@ -3745,6 +3731,14 @@ pub fn rect_contains(rect: Rectangle<i32, Logical>, px: i32, py: i32) -> bool {
 }
 
 pub fn window_title_str(window: &Window) -> String {
+    if window.is_x11() {
+        let title = window.title_string();
+        if !title.is_empty() {
+            return title;
+        }
+        let class = window.app_id_string();
+        return if class.is_empty() { "Window".to_string() } else { class };
+    }
     if let Some(toplevel) = window.toplevel() {
         let title = with_states(toplevel.wl_surface(), |states| {
             states

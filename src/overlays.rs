@@ -1,3 +1,4 @@
+use crate::window::WindowExt;
 use std::{
     fs,
     path::PathBuf,
@@ -17,7 +18,7 @@ use smithay::{
         },
     },
     output::Output,
-    reexports::wayland_server::{backend::ObjectId, Resource},
+    reexports::wayland_server::backend::ObjectId,
     utils::{Logical, Physical, Point, Rectangle, Scale, Transform},
 };
 
@@ -1284,9 +1285,7 @@ pub fn run_overlay_action(state: &mut OkayState, action: OverlayClick, pos: Poin
                 .space
                 .elements()
                 .find(|w| {
-                    w.toplevel()
-                        .map(|t| t.wl_surface().id() == win_id)
-                        .unwrap_or(false)
+                    w.surface_id().is_some_and(|sid| sid == win_id)
                 })
                 .cloned();
             if let Some(win) = target {
@@ -1302,15 +1301,11 @@ pub fn run_overlay_action(state: &mut OkayState, action: OverlayClick, pos: Poin
                 .space
                 .elements()
                 .find(|w| {
-                    w.toplevel()
-                        .map(|t| t.wl_surface().id() == win_id)
-                        .unwrap_or(false)
+                    w.surface_id().is_some_and(|sid| sid == win_id)
                 })
                 .cloned();
             if let Some(win) = target {
-                if let Some(t) = win.toplevel() {
-                    t.send_close();
-                }
+                win.close();
             }
         }
         OverlayClick::OverviewDismiss => {
@@ -1352,9 +1347,7 @@ pub fn run_overlay_action(state: &mut OkayState, action: OverlayClick, pos: Poin
         }
         OverlayClick::WinCtxClose(win_id) => {
             if let Some(win) = find_window_by_id(state, &win_id) {
-                if let Some(t) = win.toplevel() {
-                    t.send_close();
-                }
+                win.close();
             }
         }
         OverlayClick::DesktopIconClick(idx) => {
@@ -1783,7 +1776,7 @@ pub fn render_top_overlays(
             .space
             .elements()
             .filter_map(|win| {
-                let id = win.toplevel()?.wl_surface().id();
+                let id = win.surface_id()?;
                 let ws = state.workspaces.window_workspace(&id);
                 let is_min = state.workspaces.is_minimized(win);
                 let is_focused = !is_min && state.focused_window().as_ref() == Some(win);
@@ -1962,8 +1955,8 @@ pub fn render_top_overlays(
                 let is_min = state.workspaces.is_minimized(w);
                 let is_focused = !is_min && state.focused_window().as_ref() == Some(w);
                 let ws = w
-                    .toplevel()
-                    .map(|t| state.workspaces.window_workspace(&t.wl_surface().id()))
+                    .surface_id()
+                    .map(|id| state.workspaces.window_workspace(&id))
                     .unwrap_or(state.workspaces.active);
                 (window_title_str(w), ws, is_focused, is_min)
             })
@@ -3243,7 +3236,7 @@ fn find_window_by_id(state: &OkayState, id: &ObjectId) -> Option<smithay::deskto
     state
         .space
         .elements()
-        .find(|w| w.toplevel().map(|t| t.wl_surface().id() == *id).unwrap_or(false))
+        .find(|w| w.surface_id().is_some_and(|sid| sid == *id))
         .cloned()
 }
 

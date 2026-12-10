@@ -1,3 +1,4 @@
+use crate::window::WindowExt;
 use std::{io::Write, os::fd::OwnedFd};
 
 use smithay::{
@@ -104,6 +105,10 @@ impl CompositorHandler for OkayState {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        // The XWayland client is created by smithay with its own client data.
+        if let Some(xw) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            return &xw.compositor_state;
+        }
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
@@ -117,7 +122,7 @@ impl CompositorHandler for OkayState {
             if let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().map(|t| t.wl_surface() == &root).unwrap_or(false))
+                .find(|w| w.root_surface().is_some_and(|s| s == root))
                 .cloned()
             {
                 window.on_commit();
@@ -128,6 +133,7 @@ impl CompositorHandler for OkayState {
         self.popups.commit(surface);
         self.handle_xdg_commit(surface);
         self.handle_layer_commit(surface);
+        crate::xwayland::on_commit(self, surface);
     }
 }
 
@@ -188,37 +194,12 @@ impl XdgShellHandler for OkayState {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let id = surface.wl_surface().id();
-        self.unstack_window(&id);
-        self.workspaces.remove_window(&id);
-        self.focus_stack.retain(|x| x != &id);
-        self.animations.windows.remove(&id);
-        self.animations.taskbar_button_rects.remove(&id);
-        crate::render::evict_window_cache(&id);
-
-        if let Some(ref grab) = self.pointer_grab {
-            let grab_id = match grab {
-                crate::state::PointerGrabMode::Move { window, .. }
-                | crate::state::PointerGrabMode::Resize { window, .. } => {
-                    window.toplevel().map(|t| t.wl_surface().id())
-                }
-            };
-            if grab_id.as_ref() == Some(&id) {
-                self.pointer_grab = None;
-            }
-        }
-        if self
-            .last_titlebar_click
-            .as_ref()
-            .map(|(lid, _)| lid == &id)
-            .unwrap_or(false)
-        {
-            self.last_titlebar_click = None;
-        }
+        self.forget_window_id(&id);
 
         let window = self
             .space
             .elements()
-            .find(|w| w.toplevel().map(|t| t.wl_surface().id() == id).unwrap_or(false))
+            .find(|w| w.surface_id().is_some_and(|sid| sid == id))
             .cloned();
 
         if let Some(window) = window {
@@ -487,7 +468,7 @@ impl OkayState {
                 if let Some(kb) = self.seat.get_keyboard() {
                     kb.set_focus(
                         self,
-                        Some(focus_surf),
+                        Some(focus_surf.into()),
                         smithay::utils::SERIAL_COUNTER.next_serial(),
                     );
                 }
@@ -539,7 +520,7 @@ impl WlrLayerShellHandler for OkayState {
             if let Some(kb) = self.seat.get_keyboard() {
                 kb.set_focus(
                     self,
-                    Some(focus_surf),
+                    Some(focus_surf.into()),
                     smithay::utils::SERIAL_COUNTER.next_serial(),
                 );
             }
@@ -574,7 +555,7 @@ impl WlrLayerShellHandler for OkayState {
                 .seat
                 .get_keyboard()
                 .and_then(|k| k.current_focus())
-                .map(|s| s.id() == did)
+                .map(|s| s.id().as_ref() == Some(&did))
                 .unwrap_or(false);
             if need_refocus {
                 self.refocus_topmost_visible();
@@ -588,7 +569,7 @@ impl WlrLayerShellHandler for OkayState {
 // ============================================================================
 
 impl SeatHandler for OkayState {
-    type KeyboardFocus = WlSurface;
+    type KeyboardFocus = crate::xwayland::KeyboardFocusTarget;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
@@ -596,9 +577,11 @@ impl SeatHandler for OkayState {
         &mut self.seat_state
     }
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&crate::xwayland::KeyboardFocusTarget>) {
         let dh = &self.display_handle;
-        let client = focused.and_then(|s| dh.get_client(s.id()).ok());
+        let client = focused
+            .and_then(|f| f.wl_surface_owned())
+            .and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client);
     }
 
@@ -618,6 +601,11 @@ impl SelectionHandler for OkayState {
         source: Option<SelectionSource>,
         seat: Seat<Self>,
     ) {
+        if ty == SelectionTarget::Clipboard {
+            // A Wayland client owns the clipboard now: tell X11 clients (None = cleared).
+            self.clipboard_from_x11 = false;
+            crate::xwayland::wayland_selection_changed(self, source.as_ref().map(|s| s.mime_types()));
+        }
         if ty == SelectionTarget::Clipboard && source.is_some() {
             if let Ok((read_fd, write_fd)) = smithay::reexports::rustix::pipe::pipe() {
                 if request_data_device_client_selection(
@@ -638,11 +626,16 @@ impl SelectionHandler for OkayState {
     fn send_selection(
         &mut self,
         ty: SelectionTarget,
-        _mime_type: String,
+        mime_type: String,
         fd: OwnedFd,
         _seat: Seat<Self>,
         _user_data: &Self::SelectionUserData,
     ) {
+        if ty == SelectionTarget::Clipboard && self.clipboard_from_x11 {
+            // Wayland client pastes what an X11 client copied.
+            crate::xwayland::send_x11_selection(self, mime_type, fd);
+            return;
+        }
         if ty == SelectionTarget::Clipboard {
             let mut file = std::fs::File::from(fd);
             let _ = file.write_all(self.active_clipboard_text.as_bytes());
@@ -718,7 +711,7 @@ impl SessionLockHandler for OkayState {
             if let Some(kb) = self.seat.get_keyboard() {
                 kb.set_focus(
                     self,
-                    Some(wl_surf),
+                    Some(wl_surf.into()),
                     smithay::utils::SERIAL_COUNTER.next_serial(),
                 );
             }
@@ -738,6 +731,7 @@ delegate_data_control!(OkayState);
 delegate_fractional_scale!(OkayState);
 delegate_session_lock!(OkayState);
 delegate_dmabuf!(OkayState);
+smithay::delegate_xwayland_shell!(OkayState);
 delegate_relative_pointer!(OkayState);
 delegate_pointer_constraints!(OkayState);
 
