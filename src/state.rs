@@ -25,6 +25,9 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Size, SERIAL_COUNTER},
     wayland::{
         compositor::{with_states, CompositorClientState, CompositorState},
+        dmabuf::{DmabufGlobal, DmabufState},
+        pointer_constraints::PointerConstraintsState,
+        relative_pointer::RelativePointerManagerState,
         fractional_scale::{self, FractionalScaleManagerState},
         output::OutputManagerState,
         selection::{
@@ -41,6 +44,9 @@ use smithay::{
 };
 
 pub const TITLEBAR_HEIGHT: i32 = 28;
+
+/// Backend callback validating a client dmabuf against the renderer (returns `true` if importable).
+pub type DmabufImportHook = Box<dyn FnMut(&smithay::backend::allocator::dmabuf::Dmabuf) -> bool>;
 
 /// Visual theme and rendering configuration for OKay DE.
 /// Decoupled from the renderer so custom GLSL shaders, animations, and
@@ -319,6 +325,17 @@ pub struct OkayState {
     #[allow(dead_code)]
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub session_lock_state: SessionLockManagerState,
+    /// linux-dmabuf (zero-copy GPU buffers from clients). The global is created by the backend
+    /// once a renderer exists (see `main.rs`), so it advertises the renderer's real formats.
+    pub dmabuf_state: DmabufState,
+    pub dmabuf_global: Option<DmabufGlobal>,
+    /// Test-imports a client dmabuf into the active renderer; `None` = accept (winit backend).
+    pub dmabuf_import_hook: Option<DmabufImportHook>,
+    /// zwp_relative_pointer_manager_v1 + zwp_pointer_constraints_v1 (games / 3D camera control).
+    #[allow(dead_code)]
+    pub relative_pointer_state: RelativePointerManagerState,
+    #[allow(dead_code)]
+    pub pointer_constraints_state: PointerConstraintsState,
     pub ext_lock_surfaces: Vec<(Output, LockSurface)>,
     pub ext_locked: bool,
 
@@ -411,6 +428,8 @@ impl OkayState {
         let data_control_state = DataControlState::new::<Self, _>(&display_handle, None, |_| true);
         let fractional_scale_manager_state =
             FractionalScaleManagerState::new::<Self>(&display_handle);
+        let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
+        let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
         let session_lock_state =
             SessionLockManagerState::new::<Self, _>(&display_handle, |_| true);
         crate::screencopy::init_screencopy_global(&display_handle);
@@ -460,6 +479,11 @@ impl OkayState {
             data_control_state,
             fractional_scale_manager_state,
             session_lock_state,
+            dmabuf_state: DmabufState::new(),
+            dmabuf_global: None,
+            dmabuf_import_hook: None,
+            relative_pointer_state,
+            pointer_constraints_state,
             ext_lock_surfaces: Vec::new(),
             ext_locked: false,
             seat,
@@ -1955,9 +1979,7 @@ impl OkayState {
                             self.panel.launcher_open = !self.panel.launcher_open;
                         }
                         crate::panel::HotCornerAction::LockScreen => {
-                            self.overlays.locked = true;
-                            self.overlays.lock_input.clear();
-                            self.overlays.lock_error = false;
+                            self.overlays.lock();
                         }
                         crate::panel::HotCornerAction::ColorPicker => {
                             self.overlays.color_picker_active = true;

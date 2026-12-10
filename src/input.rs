@@ -8,12 +8,13 @@ use smithay::{
     },
     input::{
         keyboard::{keysyms, FilterResult},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
     },
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
-        wayland_server::Resource,
+        wayland_server::{protocol::wl_surface::WlSurface, Resource},
     },
+    wayland::pointer_constraints::PointerConstraint,
     utils::{IsAlive, Logical, Point, Size, SERIAL_COUNTER},
 };
 
@@ -69,7 +70,10 @@ enum KeyAction {
     LauncherClose,
     UnlockAttempt,
     LockBackspace,
+    LockClear,
     LockTypeChar(char),
+    /// Swallow the key without doing anything (e.g. while the lock screen checks a password).
+    None,
     NewFolderTypeChar(char),
     NewFolderBackspace,
     ConfirmNewFolder,
@@ -129,31 +133,38 @@ fn handle_keyboard_event<I: InputBackend>(state: &mut OkayState, event: I::Keybo
             let raw_sym = keysym.modified_sym();
             let raw_u32 = raw_sym.raw();
 
-            // Super + Escape -> Exit compositor cleanly
-            if modifiers.logo && raw_u32 == keysyms::KEY_Escape {
-                return FilterResult::Intercept(KeyAction::ExitCompositor);
+            // ext-session-lock client (swaylock, ...) owns the keyboard while its surface exists.
+            if state.ext_locked && !state.ext_lock_surfaces.is_empty() {
+                return FilterResult::Forward;
             }
 
-            // If session is locked, intercept all typing for the lockscreen
+            // If session is locked, intercept all typing for the lockscreen. This comes before
+            // every shortcut (including Super+Escape = exit), so nothing bypasses the lock.
             if state.overlays.locked {
-                if raw_u32 == keysyms::KEY_Return {
+                if state.overlays.lock_checking() {
+                    return FilterResult::Intercept(KeyAction::None);
+                }
+                if raw_u32 == keysyms::KEY_Return || raw_u32 == keysyms::KEY_KP_Enter {
                     return FilterResult::Intercept(KeyAction::UnlockAttempt);
                 }
                 if raw_u32 == keysyms::KEY_Escape {
-                    if state.overlays.lock_input.is_empty() {
-                        return FilterResult::Intercept(KeyAction::UnlockAttempt);
-                    }
-                    return FilterResult::Intercept(KeyAction::LockBackspace);
+                    return FilterResult::Intercept(KeyAction::LockClear);
                 }
                 if raw_u32 == keysyms::KEY_BackSpace {
                     return FilterResult::Intercept(KeyAction::LockBackspace);
                 }
-                if (0x20..=0x7e).contains(&raw_u32) {
-                    if let Some(ch) = char::from_u32(raw_u32) {
+                // Any printable character of the active layout (Polish letters, symbols, ...).
+                if !modifiers.ctrl && !modifiers.logo {
+                    if let Some(ch) = raw_sym.key_char().filter(|c| !c.is_control()) {
                         return FilterResult::Intercept(KeyAction::LockTypeChar(ch));
                     }
                 }
-                return FilterResult::Intercept(KeyAction::LockTypeChar('*'));
+                return FilterResult::Intercept(KeyAction::None);
+            }
+
+            // Super + Escape -> Exit compositor cleanly
+            if modifiers.logo && raw_u32 == keysyms::KEY_Escape {
+                return FilterResult::Intercept(KeyAction::ExitCompositor);
             }
 
             // Shortcut recording (Settings -> Personalization): the next chord is captured.
@@ -541,9 +552,7 @@ fn execute_key_action(state: &mut OkayState, action: KeyAction) {
             state.overlays.clipboard_open = !state.overlays.clipboard_open;
         }
         KeyAction::LockScreen => {
-            state.overlays.locked = true;
-            state.overlays.lock_input.clear();
-            state.overlays.lock_error = false;
+            state.overlays.lock();
             state.overlays.overview_open = false;
             state.panel.launcher_open = false;
         }
@@ -631,8 +640,18 @@ fn execute_key_action(state: &mut OkayState, action: KeyAction) {
             state.overlays.lock_input.pop();
             state.overlays.lock_error = false;
         }
+        KeyAction::None => {}
+        KeyAction::LockClear => {
+            crate::auth::wipe_string(&mut state.overlays.lock_input);
+            state.overlays.lock_error = false;
+            state.overlays.lock_message = None;
+        }
         KeyAction::LockTypeChar(ch) => {
-            if state.overlays.lock_input.len() < 32 {
+            // Reserve capacity up front so pushes never reallocate (no stray password copies).
+            if state.overlays.lock_input.capacity() < 1024 {
+                state.overlays.lock_input.reserve_exact(1024);
+            }
+            if state.overlays.lock_input.chars().count() < 256 {
                 state.overlays.lock_input.push(ch);
                 state.overlays.lock_error = false;
             }
@@ -743,6 +762,83 @@ fn execute_key_action(state: &mut OkayState, action: KeyAction) {
     }
 }
 
+/// Constraint that currently applies to pointer motion.
+enum ActiveConstraint {
+    None,
+    Locked,
+    Confined(Option<smithay::wayland::compositor::RegionAttributes>),
+}
+
+fn root_surface(surface: &WlSurface) -> WlSurface {
+    let mut cur = surface.clone();
+    while let Some(parent) = smithay::wayland::compositor::get_parent(&cur) {
+        cur = parent;
+    }
+    cur
+}
+
+/// Constraints only apply to the window the user is interacting with (keyboard focus), so
+/// Alt+Tab / Super shortcuts always give the cursor back.
+fn keyboard_owns(state: &OkayState, surface: &WlSurface) -> bool {
+    state
+        .seat
+        .get_keyboard()
+        .and_then(|k| k.current_focus())
+        .is_some_and(|f| root_surface(&f) == root_surface(surface))
+}
+
+fn constraints_allowed(state: &OkayState) -> bool {
+    !state.overlays.locked && !state.ext_locked && !state.overlays.overview_open && state.pointer_grab.is_none()
+}
+
+/// Activates a pending constraint on `surface` when the pointer is on it, inside its region,
+/// and the surface has keyboard focus.
+pub fn activate_pointer_constraint(
+    state: &mut OkayState,
+    pointer: &smithay::input::pointer::PointerHandle<OkayState>,
+    surface: &WlSurface,
+) {
+    if !constraints_allowed(state) || !keyboard_owns(state, surface) {
+        return;
+    }
+    let Some((under, origin)) = state.surface_under(state.pointer_location) else {
+        return;
+    };
+    if &under != surface {
+        return;
+    }
+    let local = (state.pointer_location - origin).to_i32_round();
+    smithay::wayland::pointer_constraints::with_pointer_constraint(surface, pointer, |c| {
+        if let Some(c) = c {
+            if !c.is_active() && c.region().map_or(true, |r| r.contains(local)) {
+                c.activate();
+            }
+        }
+    });
+}
+
+/// Looks up the active constraint for the focused surface; drops it if focus moved elsewhere.
+fn current_constraint(
+    state: &OkayState,
+    pointer: &smithay::input::pointer::PointerHandle<OkayState>,
+    surface: &WlSurface,
+    origin: Point<f64, Logical>,
+) -> ActiveConstraint {
+    let owns = keyboard_owns(state, surface);
+    let local = (state.pointer_location - origin).to_i32_round();
+    smithay::wayland::pointer_constraints::with_pointer_constraint(surface, pointer, |c| match c {
+        Some(c) if c.is_active() && !owns => {
+            c.deactivate();
+            ActiveConstraint::None
+        }
+        Some(c) if c.is_active() && c.region().map_or(true, |r| r.contains(local)) => match &*c {
+            PointerConstraint::Locked(_) => ActiveConstraint::Locked,
+            PointerConstraint::Confined(conf) => ActiveConstraint::Confined(conf.region().cloned()),
+        },
+        _ => ActiveConstraint::None,
+    })
+}
+
 fn handle_pointer_motion<I: InputBackend>(state: &mut OkayState, event: I::PointerMotionEvent) {
     let accel_delta = event.delta();
     let unaccel_delta = event.delta_unaccel();
@@ -779,7 +875,60 @@ fn handle_pointer_motion<I: InputBackend>(state: &mut OkayState, event: I::Point
     };
     let scaled_delta = Point::from((dx * sens, dy * sens));
     let new_pos = clamp_pointer_to_outputs(state, base_loc + scaled_delta);
+
+    // zwp_relative_pointer_v1: raw deltas for games/3D apps (also while the pointer is locked
+    // or pinned at a screen edge), then zwp_pointer_constraints_v1 lock/confine.
+    if constraints_allowed(state) {
+        if let Some(pointer) = state.seat.get_pointer() {
+            let under_now = state.surface_under(base_loc);
+            let mut constraint = ActiveConstraint::None;
+            if let Some((surface, origin)) = &under_now {
+                if pointer.current_focus().as_ref() == Some(surface) {
+                    constraint = current_constraint(state, &pointer, surface, *origin);
+                }
+            }
+            let unaccel = if unaccel_delta.x.is_finite() && unaccel_delta.y.is_finite() {
+                unaccel_delta
+            } else {
+                scaled_delta
+            };
+            pointer.relative_motion(
+                state,
+                under_now.clone(),
+                &RelativeMotionEvent {
+                    delta: scaled_delta,
+                    delta_unaccel: unaccel,
+                    utime: Event::time(&event),
+                },
+            );
+            match constraint {
+                ActiveConstraint::Locked => {
+                    pointer.frame(state);
+                    return;
+                }
+                ActiveConstraint::Confined(region) => {
+                    let (surface, origin) = under_now.as_ref().expect("confined implies a surface");
+                    let stays = state
+                        .surface_under(new_pos)
+                        .is_some_and(|(s, _)| &s == surface)
+                        && region.map_or(true, |r| r.contains((new_pos - *origin).to_i32_round()));
+                    if !stays {
+                        pointer.frame(state);
+                        return;
+                    }
+                }
+                ActiveConstraint::None => {}
+            }
+        }
+    }
+
     move_pointer_to(state, new_pos, Event::time_msec(&event));
+
+    if constraints_allowed(state) {
+        if let (Some(pointer), Some((surface, _))) = (state.seat.get_pointer(), state.surface_under(new_pos)) {
+            activate_pointer_constraint(state, &pointer, &surface);
+        }
+    }
 }
 
 fn handle_pointer_motion_absolute<I: InputBackend>(

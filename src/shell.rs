@@ -2,7 +2,9 @@ use std::{io::Write, os::fd::OwnedFd};
 
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
-    delegate_compositor, delegate_data_control, delegate_data_device, delegate_fractional_scale,
+    backend::allocator::{dmabuf::Dmabuf, Buffer as _},
+    delegate_compositor, delegate_data_control, delegate_data_device, delegate_dmabuf,
+    delegate_fractional_scale, delegate_pointer_constraints, delegate_relative_pointer,
     delegate_layer_shell, delegate_output, delegate_seat, delegate_session_lock, delegate_shm,
     delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
@@ -58,6 +60,8 @@ use smithay::{
             },
         },
         shm::{ShmHandler, ShmState},
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        pointer_constraints::{with_pointer_constraint, PointerConstraintsHandler},
     },
 };
 
@@ -69,6 +73,29 @@ use crate::state::{ClientState, OkayState};
 
 impl BufferHandler for OkayState {
     fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+// ============================================================================
+// linux-dmabuf: zero-copy GPU buffers (Firefox/Chromium, GTK4, Qt, Vulkan/GL games)
+// ============================================================================
+
+impl DmabufHandler for OkayState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        let importable = match self.dmabuf_import_hook.as_mut() {
+            Some(hook) => hook(&dmabuf),
+            None => true,
+        };
+        if importable {
+            let _ = notifier.successful::<OkayState>();
+        } else {
+            tracing::debug!(format = ?dmabuf.format(), "Rejecting client dmabuf the renderer cannot import");
+            notifier.failed();
+        }
+    }
 }
 
 impl CompositorHandler for OkayState {
@@ -710,3 +737,37 @@ delegate_data_device!(OkayState);
 delegate_data_control!(OkayState);
 delegate_fractional_scale!(OkayState);
 delegate_session_lock!(OkayState);
+delegate_dmabuf!(OkayState);
+delegate_relative_pointer!(OkayState);
+delegate_pointer_constraints!(OkayState);
+
+// ============================================================================
+// Pointer constraints (lock / confine) for games and 3D apps
+// ============================================================================
+
+impl PointerConstraintsHandler for OkayState {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &smithay::input::pointer::PointerHandle<Self>) {
+        // Activate right away if the pointer already sits on the (keyboard-focused) surface;
+        // otherwise `input::activate_pointer_constraint` does it on the next motion.
+        crate::input::activate_pointer_constraint(self, pointer, surface);
+    }
+
+    fn cursor_position_hint(
+        &mut self,
+        surface: &WlSurface,
+        pointer: &smithay::input::pointer::PointerHandle<Self>,
+        location: smithay::utils::Point<f64, smithay::utils::Logical>,
+    ) {
+        let active = with_pointer_constraint(surface, pointer, |c| c.is_some_and(|c| c.is_active()));
+        if !active {
+            return;
+        }
+        if let Some((under, origin)) = self.surface_under(self.pointer_location) {
+            if &under == surface {
+                let pos = origin + location;
+                self.pointer_location = pos;
+                pointer.set_location(pos);
+            }
+        }
+    }
+}

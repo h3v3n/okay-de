@@ -22,6 +22,7 @@ use smithay::{
 };
 
 use crate::{
+    notifications::{self, Notification, NotifyIcon, Outgoing},
     panel::{contrast_fg, rect_contains, window_title_str, Canvas},
     render::OkayRenderElements,
     state::OkayState,
@@ -29,10 +30,16 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct NotificationToast {
-    pub title: String,
-    pub body: String,
+    pub note: Notification,
     pub created_at: Instant,
-    pub timeout: Duration,
+}
+
+impl NotificationToast {
+    fn expired(&self, now: Instant) -> bool {
+        self.note
+            .timeout
+            .is_some_and(|t| now.duration_since(self.created_at) >= t)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -81,7 +88,10 @@ pub struct PropertiesInfo {
 #[derive(Debug)]
 pub struct OverlaysState {
     pub notifications: Vec<NotificationToast>,
-    pub history: Vec<(String, String)>,
+    /// Notification Center contents, newest first (also the source of truth for D-Bus ids).
+    pub history: Vec<Notification>,
+    /// D-Bus notification server signal channel (`None` when the server is not running).
+    pub notify_out: Option<std::sync::mpsc::Sender<Outgoing>>,
     pub notif_drawer_open: bool,
     pub calendar_open: bool,
     pub cal_month_offset: i32,
@@ -102,6 +112,10 @@ pub struct OverlaysState {
     pub lock_input: String,
     pub lock_pin: String,
     pub lock_error: bool,
+    /// Pending background password check (PAM / unix_chkpwd).
+    pub lock_check: Option<std::sync::mpsc::Receiver<crate::auth::AuthOutcome>>,
+    /// Message shown under the prompt after a failed check (e.g. from pam_faillock).
+    pub lock_message: Option<String>,
     pub screenshot_selecting: bool,
     pub screenshot_start: Option<Point<f64, Logical>>,
     pub screenshot_current: Option<Point<f64, Logical>>,
@@ -127,7 +141,12 @@ pub struct OverlaysState {
 
 #[derive(Debug, Clone)]
 pub enum OverlayClick {
-    DismissToast(usize),
+    /// Click on a toast body: invokes the `default` action if any, otherwise hides the toast.
+    ToastClick(u32),
+    /// Action button on a toast or Notification Center card: `(notification id, action key)`.
+    NotificationAction(u32, String),
+    /// Close button on a Notification Center card.
+    DismissNotification(u32),
     ClearNotifications,
     SelectClipboard(usize),
     DeleteClipboard(usize),
@@ -174,6 +193,7 @@ impl Default for OverlaysState {
         let mut s = Self {
             notifications: Vec::new(),
             history: Vec::new(),
+            notify_out: None,
             notif_drawer_open: false,
             calendar_open: false,
             cal_month_offset: 0,
@@ -196,6 +216,8 @@ impl Default for OverlaysState {
             locked: false,
             lock_input: String::new(),
             lock_pin: String::new(),
+            lock_check: None,
+            lock_message: None,
             lock_error: false,
             screenshot_selecting: false,
             screenshot_start: None,
@@ -326,15 +348,75 @@ impl OverlaysState {
         });
     }
 
-    /// Attempts to unlock the lockscreen; checks `lock_pin` if configured in `config.toml`.
+    /// Locks the session (built-in lock screen).
+    pub fn lock(&mut self) {
+        self.locked = true;
+        crate::auth::wipe_string(&mut self.lock_input);
+        self.lock_error = false;
+        self.lock_message = None;
+        self.lock_check = None;
+    }
+
+    fn unlock(&mut self) {
+        self.locked = false;
+        crate::auth::wipe_string(&mut self.lock_input);
+        self.lock_error = false;
+        self.lock_message = None;
+        self.lock_check = None;
+    }
+
+    /// True while a password check is running (input is ignored meanwhile).
+    pub fn lock_checking(&self) -> bool {
+        self.lock_check.is_some()
+    }
+
+    /// Unlock attempt: the optional `lock_pin` from `config.toml` is checked locally; anything
+    /// else is verified as the user's system password through PAM on a background thread.
     pub fn attempt_unlock(&mut self) {
-        if self.lock_pin.is_empty() || self.lock_input == self.lock_pin {
-            self.locked = false;
-            self.lock_input.clear();
-            self.lock_error = false;
-        } else {
-            self.lock_input.clear();
-            self.lock_error = true;
+        if !self.locked || self.lock_checking() {
+            return;
+        }
+        if !self.lock_pin.is_empty()
+            && crate::auth::constant_time_eq(self.lock_input.as_bytes(), self.lock_pin.as_bytes())
+        {
+            self.unlock();
+            return;
+        }
+        let secret = crate::auth::Secret::new(&self.lock_input);
+        crate::auth::wipe_string(&mut self.lock_input);
+        self.lock_error = false;
+        self.lock_message = None;
+        self.lock_check = Some(crate::auth::spawn_check(secret));
+    }
+
+    /// Collects the result of a running password check.
+    pub fn poll_lock_check(&mut self) {
+        let Some(rx) = &self.lock_check else {
+            return;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                crate::auth::AuthOutcome::Unavailable("authentication thread failed".into())
+            }
+        };
+        self.lock_check = None;
+        match outcome {
+            crate::auth::AuthOutcome::Success => self.unlock(),
+            crate::auth::AuthOutcome::Failure(msg) => {
+                self.lock_error = true;
+                self.lock_message = msg;
+            }
+            crate::auth::AuthOutcome::Unavailable(err) => {
+                tracing::error!(%err, "Lock screen cannot verify passwords");
+                self.lock_error = true;
+                self.lock_message = Some(if self.lock_pin.is_empty() {
+                    "Password check unavailable (PAM). Set lock_pin in config.toml.".into()
+                } else {
+                    "Password check unavailable (PAM) - use your PIN.".into()
+                });
+            }
         }
     }
 
@@ -379,20 +461,115 @@ impl OverlaysState {
         self.renaming_icon = None;
     }
 
+    /// Compositor-internal notification (toast + Notification Center).
     pub fn push_notification(&mut self, title: impl Into<String>, body: impl Into<String>) {
-        let t = title.into();
-        let b = body.into();
-        self.history.insert(0, (t.clone(), b.clone()));
-        if self.history.len() > 20 {
-            self.history.truncate(20);
+        self.push_note(Notification::internal(title, body));
+    }
+
+    fn emit(&self, msg: Outgoing) {
+        if let Some(tx) = &self.notify_out {
+            let _ = tx.send(msg);
         }
-        if !self.dnd_enabled {
-            self.notifications.push(NotificationToast {
-                title: t,
-                body: b,
-                created_at: Instant::now(),
-                timeout: Duration::from_secs(5),
-            });
+    }
+
+    fn emit_closed(&self, note: &Notification, reason: u32) {
+        if note.from_dbus {
+            self.emit(Outgoing::Closed { id: note.id, reason });
+        }
+    }
+
+    fn push_note(&mut self, note: Notification) {
+        if !note.transient {
+            self.history.retain(|n| n.id != note.id);
+            self.history.insert(0, note.clone());
+            if self.history.len() > notifications::HISTORY_LIMIT {
+                for old in self.history.split_off(notifications::HISTORY_LIMIT) {
+                    self.notifications.retain(|t| t.note.id != old.id);
+                    self.emit_closed(&old, notifications::reason::EXPIRED);
+                }
+            }
+        }
+        // Do Not Disturb hides toasts, except for critical notifications.
+        if !self.dnd_enabled || note.urgency == notifications::urgency::CRITICAL {
+            self.notifications.retain(|t| t.note.id != note.id);
+            self.notifications.push(NotificationToast { note, created_at: Instant::now() });
+        } else if note.transient {
+            self.emit_closed(&note, notifications::reason::EXPIRED);
+        }
+    }
+
+    /// `Notify` from D-Bus; `replaces_id` updates an existing notification in place.
+    pub fn push_dbus_notification(&mut self, note: Notification, replaces_id: u32) {
+        if replaces_id != 0 {
+            let mut replaced = false;
+            if let Some(slot) = self.history.iter_mut().find(|n| n.id == replaces_id) {
+                *slot = note.clone();
+                replaced = true;
+            }
+            if let Some(toast) = self.notifications.iter_mut().find(|t| t.note.id == replaces_id) {
+                toast.note = note.clone();
+                toast.created_at = Instant::now();
+                replaced = true;
+            }
+            if replaced {
+                return;
+            }
+        }
+        self.push_note(note);
+    }
+
+    /// Removes a notification from the toasts and the Notification Center.
+    pub fn remove_notification(&mut self, id: u32, reason: u32) {
+        let from_history = self.history.iter().position(|n| n.id == id).map(|i| self.history.remove(i));
+        let from_toasts = self
+            .notifications
+            .iter()
+            .position(|t| t.note.id == id)
+            .map(|i| self.notifications.remove(i).note);
+        if let Some(note) = from_history.or(from_toasts) {
+            self.emit_closed(&note, reason);
+        }
+    }
+
+    /// Sends `ActionInvoked` and closes the notification unless it is `resident`.
+    pub fn invoke_notification_action(&mut self, id: u32, key: &str) {
+        let note = self
+            .history
+            .iter()
+            .find(|n| n.id == id)
+            .or_else(|| self.notifications.iter().map(|t| &t.note).find(|n| n.id == id))
+            .cloned();
+        let Some(note) = note else {
+            return;
+        };
+        if note.from_dbus {
+            self.emit(Outgoing::ActionInvoked { id, key: key.to_string() });
+        }
+        if note.resident {
+            self.notifications.retain(|t| t.note.id != id);
+        } else {
+            self.remove_notification(id, notifications::reason::DISMISSED);
+        }
+    }
+
+    /// Hides a toast; transient notifications (not kept in the Notification Center) are closed.
+    fn hide_toast(&mut self, id: u32, reason: u32) {
+        if let Some(i) = self.notifications.iter().position(|t| t.note.id == id) {
+            let toast = self.notifications.remove(i);
+            if toast.note.transient {
+                self.emit_closed(&toast.note, reason);
+            }
+        }
+    }
+
+    pub fn clear_notifications(&mut self) {
+        let history = std::mem::take(&mut self.history);
+        let toasts = std::mem::take(&mut self.notifications);
+        for note in &history {
+            self.emit_closed(note, notifications::reason::DISMISSED);
+        }
+        for toast in toasts.iter().filter(|t| !history.iter().any(|n| n.id == t.note.id)) {
+            self.emit_closed(&toast.note, notifications::reason::DISMISSED);
         }
     }
 
@@ -532,9 +709,18 @@ impl OverlaysState {
     /// Periodic maintenance: expires old toast notifications, checks external notification file,
     /// and polls clipboard if `wl-paste` is available.
     pub fn poll_background(&mut self) {
+        self.poll_lock_check();
         let now = Instant::now();
-        self.notifications
-            .retain(|n| now.duration_since(n.created_at) < n.timeout);
+        let expired: Vec<u32> = self
+            .notifications
+            .iter()
+            .filter(|t| t.expired(now))
+            .map(|t| t.note.id)
+            .collect();
+        for id in expired {
+            // Persistent ones stay in the Notification Center; transient ones are closed now.
+            self.hide_toast(id, notifications::reason::EXPIRED);
+        }
 
         if let Some(until) = self.alttab_visible_until {
             if now >= until {
@@ -925,14 +1111,26 @@ fn launch_desktop_icon(state: &mut OkayState, icon: &DesktopIcon) {
 /// the action declined the click (e.g. a desktop icon covered by a window).
 pub fn run_overlay_action(state: &mut OkayState, action: OverlayClick, pos: Point<f64, Logical>) -> bool {
     match action {
-        OverlayClick::DismissToast(idx) => {
-            if idx < state.overlays.notifications.len() {
-                state.overlays.notifications.remove(idx);
+        OverlayClick::ToastClick(id) => {
+            let has_default = state
+                .overlays
+                .notifications
+                .iter()
+                .any(|t| t.note.id == id && t.note.has_default_action());
+            if has_default {
+                state.overlays.invoke_notification_action(id, "default");
+            } else {
+                state.overlays.hide_toast(id, notifications::reason::DISMISSED);
             }
         }
+        OverlayClick::NotificationAction(id, key) => {
+            state.overlays.invoke_notification_action(id, &key);
+        }
+        OverlayClick::DismissNotification(id) => {
+            state.overlays.remove_notification(id, notifications::reason::DISMISSED);
+        }
         OverlayClick::ClearNotifications => {
-            state.overlays.history.clear();
-            state.overlays.notifications.clear();
+            state.overlays.clear_notifications();
         }
         OverlayClick::SelectClipboard(idx) => {
             if let Some(text) = state.overlays.clipboard_items.get(idx).cloned() {
@@ -1502,12 +1700,18 @@ pub fn render_top_overlays(
         let uw = canvas.measure_text_px(&user_lbl, 14.5);
         canvas.draw_text_px(cx + (card_w - uw) / 2, cy + 24, &user_lbl, 14.5, [246, 248, 255, 255]);
 
-        let prompt = if state.overlays.lock_error {
-            "Incorrect PIN — try again"
+        let prompt = if state.overlays.lock_checking() {
+            "Checking…"
+        } else if state.overlays.lock_error {
+            if state.overlays.lock_pin.is_empty() {
+                "Incorrect password — try again"
+            } else {
+                "Incorrect password or PIN — try again"
+            }
         } else if state.overlays.lock_pin.is_empty() {
-            "Press Enter to unlock session"
+            "Enter your password and press Enter"
         } else {
-            "Enter PIN and press Enter to unlock"
+            "Enter your password or PIN and press Enter"
         };
         let prompt_col = if state.overlays.lock_error {
             [248, 118, 130, 255]
@@ -1525,8 +1729,14 @@ pub fn render_top_overlays(
         };
         canvas.stroke_rect(cx + 42, cy + 96, card_w - 84, 38, border_col);
 
+        if let Some(msg) = &state.overlays.lock_message {
+            let msg = fit_text(&canvas, msg, 11.5, card_w - 40, false);
+            let mw = canvas.measure_text_px(&msg, 11.5);
+            canvas.draw_text_px(cx + (card_w - mw) / 2, cy + 150, &msg, 11.5, [248, 160, 168, 240]);
+        }
+
         if state.overlays.lock_input.is_empty() {
-            let ph = "Password / PIN...";
+            let ph = if state.overlays.lock_pin.is_empty() { "Password..." } else { "Password / PIN..." };
             canvas.draw_text_px(cx + 58, cy + 108, ph, 12.5, [120, 126, 150, 210]);
         } else {
             let bullets: String = std::iter::repeat('*')
@@ -2134,14 +2344,15 @@ pub fn render_top_overlays(
     {
         let popover_frame = if state.overlays.notif_drawer_open {
             let nw = 356;
-            let max_body_w = nw - 48;
+            // Icon column (22px + gap) on the left, close button on the right.
+            let max_body_w = nw - 48 - 30 - 18;
             let probe = Canvas::new(1, 1);
-            let mut prepared_cards: Vec<(String, Vec<String>, i32)> = Vec::new();
+            let mut prepared_cards: Vec<(Notification, Vec<String>, i32)> = Vec::new();
             let mut cards_total_h = 0i32;
-            for (title, body) in state.overlays.history.iter().take(4) {
+            for note in state.overlays.history.iter().take(4) {
                 let mut lines: Vec<String> = Vec::new();
                 let mut cur_line = String::new();
-                for word in body.split_whitespace() {
+                for word in note.body.split_whitespace() {
                     let cand = if cur_line.is_empty() {
                         word.to_string()
                     } else {
@@ -2162,9 +2373,11 @@ pub fn render_top_overlays(
                 if lines.is_empty() {
                     lines.push(String::new());
                 }
-                let card_h = 34 + (lines.len() as i32) * 16;
+                lines.truncate(4);
+                let buttons_h = if note.button_actions().next().is_some() { 32 } else { 0 };
+                let card_h = 34 + (lines.len() as i32) * 16 + buttons_h;
                 cards_total_h += card_h + 8;
-                prepared_cards.push((title.clone(), lines, card_h));
+                prepared_cards.push((note.clone(), lines, card_h));
             }
             let nh = if prepared_cards.is_empty() {
                 148
@@ -2210,16 +2423,52 @@ pub fn render_top_overlays(
                 canvas.draw_text_px(16, 62, "No recent notifications.", 12.5, fg_sec);
             } else {
                 let mut iy = 48;
-                for (title, lines, card_h) in prepared_cards {
+                for (note, lines, card_h) in prepared_cards {
                     if iy + card_h > nh - 8 {
                         break;
                     }
                     canvas.fill_rounded_rect_aa(12, iy, nw - 24, card_h, 12, pill_bg);
-                    canvas.fill_rounded_rect_aa(14, iy + 8, 3, card_h - 16, 2, [accent[0], accent[1], accent[2], 235]);
-                    let st: String = title.chars().take(38).collect();
-                    canvas.draw_text_bold_px(24, iy + 8, &st, 12.5, fg_prim);
+                    let bar = if note.urgency == notifications::urgency::CRITICAL {
+                        [240, 88, 102, 245]
+                    } else {
+                        [accent[0], accent[1], accent[2], 235]
+                    };
+                    canvas.fill_rounded_rect_aa(14, iy + 8, 3, card_h - 16, 2, bar);
+                    let text_x = if draw_notification_icon(&mut canvas, 24, iy + 9, 22, &note) { 54 } else { 24 };
+                    let title = if note.title.is_empty() { &note.app_name } else { &note.title };
+                    let st = fit_text(&canvas, title, 12.5, nw - text_x - 44, true);
+                    canvas.draw_text_bold_px(text_x, iy + 8, &st, 12.5, fg_prim);
                     for (li, line) in lines.iter().enumerate() {
-                        canvas.draw_text_px(24, iy + 27 + li as i32 * 16, line, 11.5, fg_sec);
+                        canvas.draw_text_px(text_x, iy + 27 + li as i32 * 16, line, 11.5, fg_sec);
+                    }
+
+                    let origin = (output_geo.loc.x + nx, output_geo.loc.y + ny);
+                    // Close (×) in the card's top-right corner.
+                    let (cx_btn, cy_btn) = (nw - 40, iy + 6);
+                    let close_rect = Rectangle::new(
+                        (origin.0 + cx_btn, origin.1 + cy_btn).into(),
+                        (22, 22).into(),
+                    );
+                    if rect_contains(close_rect, ptr_x, ptr_y) {
+                        canvas.fill_rounded_rect_aa(cx_btn, cy_btn, 22, 22, 7, pill_hov);
+                    }
+                    canvas.draw_text_px(cx_btn + 7, cy_btn + 3, "×", 13.0, fg_sec);
+                    state
+                        .overlays
+                        .hit_regions
+                        .push((close_rect, OverlayClick::DismissNotification(note.id)));
+
+                    if note.button_actions().next().is_some() {
+                        draw_action_buttons(
+                            &mut canvas,
+                            &note,
+                            (text_x, iy + card_h - 30),
+                            nw - text_x - 24,
+                            origin,
+                            &mut state.overlays.hit_regions,
+                            pill_hov,
+                            fg_prim,
+                        );
                     }
                     iy += card_h + 8;
                 }
@@ -2592,47 +2841,78 @@ pub fn render_top_overlays(
     }
 
     // 7. Active Toast Notifications in Top-Right Corner
-    for (idx, toast) in state.overlays.notifications.iter().take(3).enumerate() {
-        let tw = 316;
-        let th = 64;
+    {
+        let tw = 340;
         let tx = (output_geo.size.w - tw - 14).max(8);
-        let top_offset = if state.panel.dock_mode || state.panel.panel_top {
+        let mut ty = if state.panel.dock_mode || state.panel.panel_top {
             state.panel.topbar_h() + 12
         } else {
             14
         };
-        let ty = top_offset + idx as i32 * (th + 8);
+        let visible: Vec<Notification> = state
+            .overlays
+            .notifications
+            .iter()
+            .rev()
+            .take(3)
+            .map(|t| t.note.clone())
+            .collect();
+        for note in visible {
+            let has_buttons = note.button_actions().next().is_some();
+            let th = if has_buttons { 100 } else { 68 };
 
-        let mut canvas = Canvas::new(tw, th);
-        canvas.fill_frosted_backdrop_panel(0, 0, tw, th, 12);
-        canvas.fill_rounded_rect_aa(6, 10, 3, th - 20, 2, [accent[0], accent[1], accent[2], 235]);
-        let st: String = toast.title.chars().take(32).collect();
-        let sb: String = toast.body.chars().take(38).collect();
-        canvas.draw_text_px(16, 12, &st, 13.0, fg_prim);
-        canvas.draw_text_px(16, 33, &sb, 11.5, fg_sec);
+            let mut canvas = Canvas::new(tw, th);
+            canvas.fill_frosted_backdrop_panel(0, 0, tw, th, 12);
+            let bar = if note.urgency == notifications::urgency::CRITICAL {
+                [240, 88, 102, 245]
+            } else {
+                [accent[0], accent[1], accent[2], 235]
+            };
+            canvas.fill_rounded_rect_aa(6, 10, 3, th - 20, 2, bar);
 
-        state.overlays.hit_regions.push((
-            Rectangle::new(
-                (output_geo.loc.x + tx, output_geo.loc.y + ty).into(),
-                (tw, th).into(),
-            ),
-            OverlayClick::DismissToast(idx),
-        ));
+            let text_x = if draw_notification_icon(&mut canvas, 16, 14, 36, &note) { 62 } else { 16 };
+            let text_w = tw - text_x - 12;
+            let title = if note.title.is_empty() { &note.app_name } else { &note.title };
+            let st = fit_text(&canvas, title, 13.0, text_w, true);
+            let sb = fit_text(&canvas, &note.body, 11.5, text_w, false);
+            canvas.draw_text_bold_px(text_x, 13, &st, 13.0, fg_prim);
+            canvas.draw_text_px(text_x, 35, &sb, 11.5, fg_sec);
 
-        if let Some(elem) = upload_canvas(&canvas, (tx, ty), renderer, scale) {
-            elements.push(elem);
-            if let Some(sh) = crate::render::panel_backdrop_element(
-                state,
-                renderer,
-                output,
-                scale,
-                "toast",
-                Rectangle::new((tx, ty).into(), (tw, th).into()),
-                12.0,
-                1.0,
-            ) {
-                elements.push(sh);
+            let origin = (output_geo.loc.x + tx, output_geo.loc.y + ty);
+            // Body first: hit regions are matched last-pushed-first, so buttons win over the body.
+            state.overlays.hit_regions.push((
+                Rectangle::new(origin.into(), (tw, th).into()),
+                OverlayClick::ToastClick(note.id),
+            ));
+            if has_buttons {
+                draw_action_buttons(
+                    &mut canvas,
+                    &note,
+                    (text_x, 64),
+                    tw - text_x - 12,
+                    origin,
+                    &mut state.overlays.hit_regions,
+                    pill_bg,
+                    fg_prim,
+                );
             }
+
+            if let Some(elem) = upload_canvas(&canvas, (tx, ty), renderer, scale) {
+                elements.push(elem);
+                if let Some(sh) = crate::render::panel_backdrop_element(
+                    state,
+                    renderer,
+                    output,
+                    scale,
+                    "toast",
+                    Rectangle::new((tx, ty).into(), (tw, th).into()),
+                    12.0,
+                    1.0,
+                ) {
+                    elements.push(sh);
+                }
+            }
+            ty += th + 8;
         }
     }
 
@@ -3022,5 +3302,78 @@ fn calendar_grid_info(month_offset: i32) -> (String, i32, i32, Option<i32>) {
         let m_name = MONTHS[(mon0 as usize).min(11)];
         let today = if month_offset == 0 { Some(cur_day) } else { None };
         (format!("{} {}", m_name, year), mon_start, days_in_month, today)
+    }
+}
+
+/// Draws the notification's app icon / image at `(x, y)`; returns `false` when there is none (yet).
+fn draw_notification_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32, note: &Notification) -> bool {
+    match &note.icon {
+        NotifyIcon::Image(img) => {
+            crate::icons::blit_icon_to_canvas(canvas, x, y, size, size, img);
+            true
+        }
+        NotifyIcon::Named(name) => match crate::icons::load_system_icon(name, size) {
+            Some(decoded) => {
+                crate::icons::blit_icon_to_canvas(canvas, x, y, size, size, &decoded);
+                true
+            }
+            None => false,
+        },
+        NotifyIcon::None => false,
+    }
+}
+
+/// Truncates `text` with an ellipsis so it fits in `max_w` pixels.
+fn fit_text(canvas: &Canvas, text: &str, px: f32, max_w: i32, bold: bool) -> String {
+    let measure = |t: &str| {
+        if bold {
+            canvas.measure_text_bold_px(t, px)
+        } else {
+            canvas.measure_text_px(t, px)
+        }
+    };
+    if measure(text) <= max_w {
+        return text.to_string();
+    }
+    let mut out: String = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if measure(&format!("{out}…")) > max_w {
+            out.pop();
+            break;
+        }
+    }
+    format!("{}…", out.trim_end())
+}
+
+/// Draws up to three action buttons in a row starting at `pos` (canvas coordinates) and registers
+/// their hit regions (`origin` = canvas position in global logical coordinates).
+#[allow(clippy::too_many_arguments)]
+fn draw_action_buttons(
+    canvas: &mut Canvas,
+    note: &Notification,
+    pos: (i32, i32),
+    max_w: i32,
+    origin: (i32, i32),
+    hit_regions: &mut Vec<(Rectangle<i32, Logical>, OverlayClick)>,
+    bg: [u8; 4],
+    fg: [u8; 4],
+) {
+    let (mut bx, by) = pos;
+    let end = pos.0 + max_w;
+    let bh = 24;
+    for (key, label) in note.button_actions().take(3) {
+        let label = fit_text(canvas, label, 11.5, 120, false);
+        let bw = canvas.measure_text_px(&label, 11.5) + 20;
+        if bx + bw > end {
+            break;
+        }
+        canvas.fill_rounded_rect_aa(bx, by, bw, bh, 8, bg);
+        canvas.draw_text_px(bx + 10, by + 5, &label, 11.5, fg);
+        hit_regions.push((
+            Rectangle::new((origin.0 + bx, origin.1 + by).into(), (bw, bh).into()),
+            OverlayClick::NotificationAction(note.id, key.clone()),
+        ));
+        bx += bw + 8;
     }
 }

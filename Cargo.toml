@@ -43,6 +43,7 @@ xkbcommon = "0.8"
 # okay-files thumbnails (already in the lockfile through resvg)
 zune-jpeg = "0.4"
 image-webp = "0.2"
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
 
 [profile.release]
 opt-level = 3

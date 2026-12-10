@@ -7,6 +7,8 @@
 #   /usr/share/applications/{okay-files,okay-term}.desktop
 #   /usr/share/icons/{okay-icons,okay-cursors}
 #   /usr/share/okay-de/{cursors/,version}
+#   /usr/share/xdg-desktop-portal/okayde-portals.conf
+#   /etc/pam.d/okay-de                                  (lock screen password check)
 #
 # Usage examples:
 #   sudo ./install.sh                         # build + install to /usr/local
@@ -29,6 +31,8 @@ SESSIONS_DIR="/usr/share/wayland-sessions"
 APPS_DIR="/usr/share/applications"
 ICONS_DIR="/usr/share/icons"
 DATA_DIR="/usr/share/okay-de"
+PORTALS_DIR="/usr/share/xdg-desktop-portal"
+PAM_FILE="/etc/pam.d/okay-de"
 
 usage() {
     cat <<EOF
@@ -76,7 +80,10 @@ uninstall() {
     check_root
     local b d
     for b in "${BINARIES[@]}"; do rm -f -- "${DESTDIR}${BIN_DIR}/$b"; done
-    rm -f -- "${DESTDIR}${SESSIONS_DIR}/okay-de.desktop"
+    rm -f -- "${DESTDIR}${SESSIONS_DIR}/okay-de.desktop" "${DESTDIR}${PORTALS_DIR}/okayde-portals.conf"
+    if [[ -f "${DESTDIR}${PAM_FILE}" ]] && grep -q "Installed by OKay DE install.sh" "${DESTDIR}${PAM_FILE}"; then
+        rm -f -- "${DESTDIR}${PAM_FILE}"
+    fi
     for d in "${APP_DESKTOPS[@]}"; do rm -f -- "${DESTDIR}${APPS_DIR}/$d"; done
     rm -rf -- "${DESTDIR}${ICONS_DIR}/okay-icons" "${DESTDIR}${ICONS_DIR}/okay-cursors" "${DESTDIR}${DATA_DIR}"
     info "OKay DE removed."
@@ -144,6 +151,11 @@ do_install() {
         [[ -f "$SRC_DIR/$d" ]] && install -Dm644 "$SRC_DIR/$d" "${DESTDIR}${APPS_DIR}/$d"
     done
 
+    info "Installing xdg-desktop-portal config"
+    install -Dm644 "$SRC_DIR/okayde-portals.conf" "${DESTDIR}${PORTALS_DIR}/okayde-portals.conf"
+
+    install_pam_service
+
     info "Installing icon and cursor themes"
     install_tree "$SRC_DIR/icons/okay-icons" "${DESTDIR}${ICONS_DIR}/okay-icons"
     install_tree "$SRC_DIR/cursors/okay-cursors" "${DESTDIR}${ICONS_DIR}/okay-cursors"
@@ -167,10 +179,33 @@ do_install() {
     info "OKay DE $(cat "${DESTDIR}${DATA_DIR}/version") installed (Alpha/Beta). Pick \"OKay DE\" in your display manager."
 }
 
+# PAM service for the lock screen: auth only, using the distro's standard stack (pam_unix,
+# pam_faillock, ...). An existing admin-edited file is kept.
+install_pam_service() {
+    local target="${DESTDIR}${PAM_FILE}" pamd="${DESTDIR}/etc/pam.d" line
+    if [[ -f "$target" ]] && ! grep -q "Installed by OKay DE install.sh" "$target"; then
+        info "Keeping existing ${PAM_FILE}"
+        return 0
+    fi
+    if [[ -f "$pamd/system-auth" ]]; then
+        line="auth      include   system-auth"        # Arch, Fedora, Void, openSUSE
+    elif [[ -f "$pamd/common-auth" ]]; then
+        line="@include common-auth"                   # Debian / Ubuntu
+    else
+        warn "no system-auth/common-auth in $pamd - lock screen will fall back to unix_chkpwd"
+        return 0
+    fi
+    info "Installing PAM service ${PAM_FILE}"
+    install -d -m755 "$pamd"
+    printf '#%%PAM-1.0\n# Installed by OKay DE install.sh - lock screen password verification.\n%s\n' \
+        "$line" > "$target"
+    chmod 644 "$target"
+}
+
 check_runtime_deps() {
     [[ -n "$DESTDIR" ]] && return 0   # can't check a foreign root reliably
     local missing=() t
-    for t in wpctl nmcli bluetoothctl wl-copy grim rsvg-convert pkexec; do
+    for t in wpctl nmcli bluetoothctl wl-copy grim rsvg-convert pkexec dbus-update-activation-environment; do
         command -v "$t" >/dev/null 2>&1 || missing+=("$t")
     done
     if ((${#missing[@]})); then

@@ -1,5 +1,6 @@
 mod adshield;
 mod animation;
+mod auth;
 mod blur;
 mod desktop;
 mod icons;
@@ -9,12 +10,14 @@ mod panel;
 mod popover;
 mod icon_set;
 mod mimeapps;
+mod notifications;
 mod context_menu;
 mod cursors;
 mod keychord;
 mod screenshot;
 mod render;
 mod screencopy;
+mod session;
 mod settings;
 mod shell;
 mod state;
@@ -42,11 +45,12 @@ use smithay::{
             exporter::gbm::GbmFramebufferExporter,
             DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType,
         },
-        egl::{EGLContext, EGLDisplay},
+        egl::{EGLContext, EGLDevice, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
             damage::OutputDamageTracker,
             gles::GlesRenderer,
+            ImportDma,
         },
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
         udev::{self, UdevBackend, UdevEvent},
@@ -61,7 +65,7 @@ use smithay::{
         wayland_server::Display,
     },
     utils::{DeviceFd, Scale, Transform},
-    wayland::socket::ListeningSocketSource,
+    wayland::{dmabuf::DmabufFeedbackBuilder, socket::ListeningSocketSource},
 };
 use tracing_subscriber::EnvFilter;
 
@@ -267,6 +271,8 @@ fn run_winit() -> Result<(), Box<dyn std::error::Error>> {
 
     let (mut event_loop, mut display, mut state) = init_wayland_loop()?;
     std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
+    init_winit_dmabuf_global(&mut state, backend.renderer());
+    crate::session::start_session_services(true);
     state.spawn_autostart();
 
     let size = backend.window_size();
@@ -471,6 +477,9 @@ struct DrmDeviceData {
 fn run_drm() -> Result<(), Box<dyn std::error::Error>> {
     let (mut event_loop, mut display, mut state) = init_wayland_loop()?;
     std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
+    crate::session::start_session_services(false);
+    // org.freedesktop.Notifications - DRM only, a nested compositor must not take the host's.
+    state.overlays.notify_out = crate::notifications::start(&event_loop.handle());
     state.spawn_autostart();
 
     let (session, notifier) = LibSeatSession::new()?;
@@ -975,6 +984,10 @@ fn on_drm_device_added(
         }
     })?;
 
+    if state.dmabuf_global.is_none() {
+        init_drm_dmabuf_global(state, drm_data_rc, node, &renderer);
+    }
+
     drm_data.dev_to_node.insert(dev_id, node);
     drm_data.devices.insert(
         node,
@@ -1058,4 +1071,90 @@ fn on_drm_device_removed(
             drm_data.used_crtcs.remove(&(node, crtc_handle));
         }
     }
+    if drm_data.devices.is_empty() {
+        // The GPU backing the dmabuf global is gone; a re-added GPU creates a fresh one.
+        if let Some(global) = state.dmabuf_global.take() {
+            state
+                .dmabuf_state
+                .destroy_global::<OkayState>(&state.display_handle, global);
+        }
+        state.dmabuf_import_hook = None;
+    }
+}
+
+// ============================================================================
+// linux-dmabuf global (hardware-accelerated client buffers)
+// ============================================================================
+
+/// Creates the linux-dmabuf v4 global for the DRM backend. The default feedback points clients at
+/// the GPU's render node, and client buffers are test-imported into that GPU's GLES renderer.
+fn init_drm_dmabuf_global(
+    state: &mut OkayState,
+    drm_data_rc: &Rc<RefCell<DrmBackendData>>,
+    node: DrmNode,
+    renderer: &GlesRenderer,
+) {
+    let formats = renderer.dmabuf_formats();
+    if formats.iter().next().is_none() {
+        tracing::warn!(?node, "Renderer reports no dmabuf formats; linux-dmabuf disabled");
+        return;
+    }
+    let render_node = node
+        .node_with_type(NodeType::Render)
+        .and_then(Result::ok)
+        .unwrap_or(node);
+    let global = match DmabufFeedbackBuilder::new(render_node.dev_id(), formats.clone()).build() {
+        Ok(feedback) => state
+            .dmabuf_state
+            .create_global_with_default_feedback::<OkayState>(&state.display_handle, &feedback),
+        Err(err) => {
+            tracing::warn!(?err, "dmabuf feedback unavailable; falling back to linux-dmabuf v3");
+            state
+                .dmabuf_state
+                .create_global::<OkayState>(&state.display_handle, formats)
+        }
+    };
+
+    // Weak: OkayState must not keep the backend alive (and must not form an Rc cycle).
+    let drm_data_weak = Rc::downgrade(drm_data_rc);
+    state.dmabuf_import_hook = Some(Box::new(move |dmabuf| {
+        let Some(drm_data) = drm_data_weak.upgrade() else {
+            return false;
+        };
+        // Client requests are dispatched outside backend borrows; if it is ever busy, accept and
+        // let the render path reject a broken buffer instead of failing a valid one.
+        let Ok(mut data) = drm_data.try_borrow_mut() else {
+            return true;
+        };
+        data.devices
+            .get_mut(&node)
+            .is_some_and(|dev| dev.renderer.import_dmabuf(dmabuf, None).is_ok())
+    }));
+    state.dmabuf_global = Some(global);
+    tracing::info!(?render_node, "linux-dmabuf enabled (GPU-accelerated client buffers)");
+}
+
+/// Nested (winit) backend: v4 when the host EGL exposes a render node, v3 otherwise.
+/// No import hook: the renderer is owned by the winit event source.
+fn init_winit_dmabuf_global(state: &mut OkayState, renderer: &mut GlesRenderer) {
+    let formats = renderer.dmabuf_formats();
+    if formats.iter().next().is_none() {
+        tracing::warn!("Winit renderer reports no dmabuf formats; linux-dmabuf disabled");
+        return;
+    }
+    let render_node = EGLDevice::device_for_display(renderer.egl_context().display())
+        .ok()
+        .and_then(|dev| dev.try_get_render_node().ok().flatten());
+    let feedback = render_node
+        .and_then(|node| DmabufFeedbackBuilder::new(node.dev_id(), formats.clone()).build().ok());
+    let global = match feedback {
+        Some(feedback) => state
+            .dmabuf_state
+            .create_global_with_default_feedback::<OkayState>(&state.display_handle, &feedback),
+        None => state
+            .dmabuf_state
+            .create_global::<OkayState>(&state.display_handle, formats),
+    };
+    state.dmabuf_global = Some(global);
+    tracing::info!(?render_node, "linux-dmabuf enabled (winit)");
 }

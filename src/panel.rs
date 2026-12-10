@@ -1685,8 +1685,7 @@ pub fn run_click_target(state: &mut OkayState, target: ClickTarget) {
         }
         ClickTarget::PowerLock => {
             state.panel.launcher_open = false;
-            state.overlays.locked = true;
-            state.overlays.lock_input.clear();
+            state.overlays.lock();
         }
         ClickTarget::PowerSuspend => {
             state.panel.launcher_open = false;
