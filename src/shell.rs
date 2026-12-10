@@ -119,14 +119,22 @@ impl CompositorHandler for OkayState {
             while let Some(parent) = get_parent(&root) {
                 root = parent;
             }
-            if let Some(window) = self
+            let found = self
                 .space
                 .elements()
                 .find(|w| w.root_surface().is_some_and(|s| s == root))
-                .cloned()
-            {
+                .cloned();
+            if let Some(window) = found {
                 window.on_commit();
                 self.blur_dirty = true;
+                // GTK & co. report their shadow offset only with the first real buffer; re-place
+                // compositor-managed windows so the visible frame matches the tile/maximized area.
+                if root == *surface
+                    && window.take_geometry_offset_change()
+                    && (self.workspaces.is_maximized(&window) || self.workspaces.tiling_enabled())
+                {
+                    self.refit_window_layout(&window);
+                }
             }
         }
 

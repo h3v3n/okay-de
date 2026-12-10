@@ -86,8 +86,6 @@ uniform float u_radius;
 uniform vec3 u_tint;
 uniform float u_tint_alpha;
 uniform float u_edge_alpha;
-uniform float u_squircle;
-uniform float u_sheen;
 #ifdef EXTERNAL
 uniform samplerExternalOES tex;
 #else
@@ -99,19 +97,10 @@ float sdRoundedBox(vec2 p, vec2 b, float r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 
-// Approximate signed distance (px) to a superellipse |x|^5 + |y|^5 = 1 (Apple-style squircle).
-float sdSquircle(vec2 p, vec2 b) {
-    vec2 q = abs(p) / max(b, vec2(1.0));
-    float f = pow(pow(q.x, 5.0) + pow(q.y, 5.0), 0.2);
-    return (f - 1.0) * min(b.x, b.y);
-}
-
 void main() {
     vec2 local_uv = clamp(v_coords, vec2(0.0), vec2(1.0));
     vec2 px = local_uv * u_size;
-    float d = u_squircle > 0.5
-        ? sdSquircle(px - u_size * 0.5, u_size * 0.5)
-        : sdRoundedBox(px - u_size * 0.5, u_size * 0.5, u_radius);
+    float d = sdRoundedBox(px - u_size * 0.5, u_size * 0.5, u_radius);
     float mask = 1.0 - smoothstep(-0.75, 0.75, d);
     if (mask <= 0.001) {
         discard;
@@ -134,8 +123,7 @@ void main() {
     // Lighter frosted glass tint so background colors & shapes show through cleanly
     vec3 col = mix(blurred_color, u_tint, u_tint_alpha);
 
-    // Soft top-down specular sheen (glass tiles), then a crisp 1px bright border on the SDF perimeter
-    col = mix(col, vec3(1.0), u_sheen * (1.0 - local_uv.y) * (1.0 - local_uv.y));
+    // Crisp 1px bright border on the SDF perimeter
     float edge = (1.0 - smoothstep(0.0, 1.05, abs(d + 0.5))) * u_edge_alpha;
     col = mix(col, vec3(1.0), edge);
 
@@ -181,8 +169,8 @@ impl OutputBlurState {
 }
 
 /// Blurred *desktop backdrop* (wallpaper + background layer-shell surfaces only) of one output.
-/// Desktop icon glass tiles sample this instead of the full scene blur, so an icon's own pixels
-/// (or a neighbour's) never bleed into its tile through transparent cut-outs.
+/// Translucent okay-term windows sample this instead of the full scene blur, so other windows
+/// never bleed into their backdrop.
 struct DesktopBackdropState {
     key: u64,
     phys_size: Size<i32, Physical>,
@@ -239,8 +227,6 @@ fn ensure_shaders(renderer: &mut GlesRenderer) -> Option<(GlesTexProgram, GlesTe
                     UniformName::new("u_tint", UniformType::_3f),
                     UniformName::new("u_tint_alpha", UniformType::_1f),
                     UniformName::new("u_edge_alpha", UniformType::_1f),
-                    UniformName::new("u_squircle", UniformType::_1f),
-                    UniformName::new("u_sheen", UniformType::_1f),
                 ],
             ) {
                 Ok(p) => p,
@@ -559,8 +545,6 @@ pub fn blur_panel_element(
             Uniform::new("u_tint", tint),
             Uniform::new("u_tint_alpha", tint_alpha),
             Uniform::new("u_edge_alpha", edge_alpha),
-            Uniform::new("u_squircle", 0.0f32),
-            Uniform::new("u_sheen", 0.0f32),
         ],
     )))
 }
@@ -630,23 +614,6 @@ pub fn update_desktop_backdrop(
     });
 }
 
-/// Frosted squircle glass tile for a desktop icon at `rect` (output-local logical), sampling the
-/// blurred desktop backdrop from [`update_desktop_backdrop`].
-#[allow(clippy::too_many_arguments)]
-pub fn desktop_tile_element(
-    renderer: &mut GlesRenderer,
-    output: &Output,
-    scale: Scale<f64>,
-    rect: Rectangle<i32, Logical>,
-    tint_rgb: [u8; 3],
-    tint_alpha: f32,
-    edge_alpha: f32,
-    alpha: f32,
-) -> Option<OkayRenderElements> {
-    let radius = rect.size.w.min(rect.size.h) as f32 * 0.25;
-    backdrop_shape_element(renderer, output, scale, rect, radius, true, 0.10, tint_rgb, tint_alpha, edge_alpha, alpha)
-}
-
 /// Frosted wallpaper behind a translucent window (rounded rectangle, no tint/sheen —
 /// the client draws its own tint). Uses the cached desktop backdrop blur.
 pub fn window_backdrop_element(
@@ -657,7 +624,7 @@ pub fn window_backdrop_element(
     radius: f32,
     alpha: f32,
 ) -> Option<OkayRenderElements> {
-    backdrop_shape_element(renderer, output, scale, rect, radius, false, 0.0, [0, 0, 0], 0.0, 0.0, alpha)
+    backdrop_shape_element(renderer, output, scale, rect, radius, [0, 0, 0], 0.0, 0.0, alpha)
 }
 
 /// Whether okay-term asks for blur-behind (`[background] mode = "blur"`, the default),
@@ -714,8 +681,6 @@ fn backdrop_shape_element(
     scale: Scale<f64>,
     rect: Rectangle<i32, Logical>,
     radius: f32,
-    squircle: bool,
-    sheen: f32,
     tint_rgb: [u8; 3],
     tint_alpha: f32,
     edge_alpha: f32,
@@ -762,8 +727,6 @@ fn backdrop_shape_element(
             ),
             Uniform::new("u_tint_alpha", tint_alpha),
             Uniform::new("u_edge_alpha", edge_alpha),
-            Uniform::new("u_squircle", if squircle { 1.0f32 } else { 0.0 }),
-            Uniform::new("u_sheen", sheen),
         ],
     )))
 }

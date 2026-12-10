@@ -446,86 +446,35 @@ pub fn set_default_audio_sink(sink_id: &str) -> (Option<i32>, Option<bool>, Vec<
     poll_audio_state()
 }
 
-const GITHUB_REPO_URL: &str = "https://github.com/h3v3n/okay-de.git";
-
-fn find_okay_repo_dir() -> Option<std::path::PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
-        candidates.push(std::path::PathBuf::from(manifest));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let h = std::path::PathBuf::from(home);
-        candidates.push(h.join("Documents/okay-de"));
-        candidates.push(h.join("okay-de"));
-    }
-    candidates.into_iter().find(|p| p.join(".git").is_dir())
+/// Installed OKay DE version shown in Settings → About.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledVersion {
+    pub version: String,
+    /// Where the version came from (shown as helper text).
+    pub source: &'static str,
 }
 
-/// Checks for new OKay DE commits on GitHub (`https://github.com/h3v3n/okay-de`).
-pub fn check_system_updates() -> String {
-    let remote_sha = Command::new("git")
-        .args(["ls-remote", GITHUB_REPO_URL, "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .split_whitespace()
-                .next()
-                .map(|s| s.to_string())
-        });
+/// Version file written by `install.sh` / the distro package.
+const VERSION_FILES: &[&str] = &["/usr/share/okay-de/version", "/usr/local/share/okay-de/version"];
 
-    let Some(remote_full) = remote_sha else {
-        return "Could not reach GitHub (github.com/h3v3n/okay-de)".to_string();
-    };
-    let remote_short: String = remote_full.chars().take(7).collect();
-
-    if let Some(repo) = find_okay_repo_dir() {
-        let _ = Command::new("git").arg("-C").arg(&repo).args(["fetch", "origin"]).output();
-        let local_full = Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-
-        if local_full == remote_full {
-            return format!("OKay DE is up to date ({})", remote_short);
+/// Resolves the installed version: `OKAY_DE_VERSION` (runtime env, then build-time env), the
+/// version file written at install time, and finally the Cargo package version.
+/// OKay DE no longer updates itself; it is updated with the system (package manager / ISO).
+pub fn installed_version() -> InstalledVersion {
+    let clean = |v: &str| Some(v.trim().to_string()).filter(|v| !v.is_empty());
+    if let Some(v) = std::env::var("OKAY_DE_VERSION").ok().as_deref().and_then(clean) {
+        return InstalledVersion { version: v, source: "OKAY_DE_VERSION" };
+    }
+    if let Some(v) = option_env!("OKAY_DE_VERSION").and_then(clean) {
+        return InstalledVersion { version: v, source: "Build" };
+    }
+    for path in VERSION_FILES {
+        if let Some(v) = std::fs::read_to_string(path).ok().as_deref().and_then(clean) {
+            return InstalledVersion { version: v, source: path };
         }
-        let behind = Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["rev-list", "--count", &format!("{}..{}", local_full, remote_full)])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok());
-        return match behind {
-            Some(n) if n > 0 => format!("GitHub update available: {} new commit(s) ({})", n, remote_short),
-            _ => format!("GitHub HEAD {} differs from local build", remote_short),
-        };
     }
-
-    format!("Latest GitHub commit: {} (click Update)", remote_short)
-}
-
-/// Returns the interactive terminal command to pull, build, and install OKay DE from GitHub.
-pub fn install_system_updates_cmd() -> String {
-    if let Some(repo) = find_okay_repo_dir() {
-        format!(
-            "cd '{}' && echo '=== Updating OKay DE from GitHub ===' && git pull --ff-only origin main && cargo build --release && sudo install -Dm755 target/release/okay-de /usr/local/bin/okay-de && echo && echo 'Updated! Restart OKay DE to apply.'; read -p 'Press Enter to close...'",
-            repo.display()
-        )
-    } else {
-        format!(
-            "mkdir -p \"$HOME/okay-de\" && if [ ! -d \"$HOME/okay-de/.git\" ]; then git clone {} \"$HOME/okay-de\"; fi && cd \"$HOME/okay-de\" && git pull --ff-only origin main && cargo build --release && sudo install -Dm755 target/release/okay-de /usr/local/bin/okay-de && echo && echo 'Updated! Restart OKay DE to apply.'; read -p 'Press Enter to close...'",
-            GITHUB_REPO_URL
-        )
+    InstalledVersion {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        source: if cfg!(debug_assertions) { "Development build" } else { "Cargo package" },
     }
 }

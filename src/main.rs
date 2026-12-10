@@ -23,6 +23,7 @@ mod session;
 mod settings;
 mod shell;
 mod state;
+mod ui;
 mod system_backends;
 mod window;
 mod worker;
@@ -242,10 +243,43 @@ fn init_wayland_loop() -> Result<
 
     let mut state = OkayState::new(&display, event_loop.get_signal(), socket_name);
     crate::idle::init(&mut state, event_loop.handle());
+    apply_ui_preview(&mut state);
     crate::cursors::ensure_builtin_pack_installed();
     crate::cursors::apply_prefs(&state.panel, true);
 
     Ok((event_loop, display, state))
+}
+
+/// Developer aid for UI work and screenshots: `OKAY_DE_UI_PREVIEW=settings:appearance,control_center`
+/// opens the listed panels at startup (`settings[:tab]`, `control_center`, `notifications`,
+/// `launcher`, `lock`, `toasts`, `tiling`, `light`, `dark`).
+fn apply_ui_preview(state: &mut OkayState) {
+    let Ok(spec) = std::env::var("OKAY_DE_UI_PREVIEW") else {
+        return;
+    };
+    for item in spec.split(',').map(str::trim) {
+        let (name, arg) = item.split_once(':').unwrap_or((item, ""));
+        match name {
+            "settings" => {
+                state.settings.open = true;
+                if !arg.is_empty() {
+                    state.settings.select_tab_by_name(arg);
+                }
+            }
+            "control_center" => state.overlays.control_center_open = true,
+            "notifications" => state.overlays.notif_drawer_open = true,
+            "launcher" => state.panel.launcher_open = true,
+            "lock" => state.overlays.lock(),
+            "tiling" => state.toggle_tiling(),
+            "light" => state.panel.light_mode = true,
+            "dark" => state.panel.light_mode = false,
+            "toasts" => {
+                state.overlays.push_notification("Steam", "Your download of Portal 2 has finished.");
+                state.overlays.push_notification("Battery", "20% remaining — plug in soon.");
+            }
+            other => tracing::warn!(item = other, "Unknown OKAY_DE_UI_PREVIEW item"),
+        }
+    }
 }
 
 // ============================================================================
@@ -440,6 +474,7 @@ fn run_winit() -> Result<(), Box<dyn std::error::Error>> {
         display.flush_clients()?;
         crate::xwayland::sync_x11_geometry(&mut state);
         crate::idle::update(&mut state);
+        crate::session::sync_gtk_theme(state.panel.light_mode, state.panel.accent_rgb());
         state.space.refresh();
         state.popups.cleanup();
     }
@@ -770,6 +805,7 @@ fn run_drm() -> Result<(), Box<dyn std::error::Error>> {
         display.flush_clients()?;
         crate::xwayland::sync_x11_geometry(&mut state);
         crate::idle::update(&mut state);
+        crate::session::sync_gtk_theme(state.panel.light_mode, state.panel.accent_rgb());
         state.space.refresh();
         state.popups.cleanup();
     }

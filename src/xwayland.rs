@@ -36,7 +36,7 @@ use smithay::{
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
     xwayland::{
-        xwm::{Reorder, ResizeEdge as X11ResizeEdge, XwmId},
+        xwm::{Reorder, ResizeEdge as X11ResizeEdge, WmWindowProperty, XwmId},
         X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler,
     },
 };
@@ -423,6 +423,18 @@ impl XwmHandler for OkayState {
         _above: Option<u32>,
     ) {
         // Override-redirect windows are drawn at `X11Surface::geometry()`; nothing to do.
+    }
+
+    fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        // Steam/Discord set `_MOTIF_WM_HINTS` (no decorations) after mapping; drop the titlebar
+        // space reserved for them.
+        if property == WmWindowProperty::MotifHints {
+            if let Some(w) = managed_window(self, &window) {
+                tracing::debug!(title = %window.title(), csd = window.is_decorated(), "X11 decoration mode changed");
+                self.refit_window_layout(&w);
+                sync_x11_geometry(self);
+            }
+        }
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {

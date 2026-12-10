@@ -21,22 +21,28 @@ use smithay::{
 };
 
 use crate::{
+    ui,
     panel::{active_font_name, contrast_fg, rect_contains, Canvas, ACCENT_PRESETS},
     render::OkayRenderElements,
     state::OkayState,
 };
 
 pub const SETTINGS_WIDTH: i32 = 740;
-pub const SETTINGS_HEIGHT: i32 = 676;
-const HEADER_HEIGHT: i32 = 38;
-const SIDEBAR_WIDTH: i32 = 185;
-/// Width of grouped content cards in the right pane.
-const CARD_W: i32 = 506;
+pub const SETTINGS_HEIGHT: i32 = 708;
+// Layout grid (see `ui.rs`): 6/12/16/24 spacing, 8/12/16 radii.
+const HEADER_HEIGHT: i32 = 48;
+const SIDEBAR_WIDTH: i32 = 192;
+/// Width of grouped content cards in the right pane (pane padding: `ui::space::L`).
+const CARD_W: i32 = SETTINGS_WIDTH - SIDEBAR_WIDTH - ui::space::L * 2;
 /// Height of a single row inside a grouped card.
-const ROW_H: i32 = 34;
+const ROW_H: i32 = ui::size::ROW;
 /// Sidebar row pitch and height.
-const SIDEBAR_ROW_STEP: i32 = 34;
+const SIDEBAR_ROW_STEP: i32 = 32;
 const SIDEBAR_ROW_H: i32 = 30;
+/// Section header → card distance (header text + `XS`).
+const SECTION_GAP: i32 = 20;
+/// Card → next section header distance.
+const SECTION_SPACING: i32 = ui::space::M;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -52,6 +58,18 @@ pub enum SettingsTab {
     Shortcuts,
     AdShield,
     Tweaks,
+}
+
+impl SettingsState {
+    /// Selects a tab by (case-insensitive) variant name, e.g. `appearance`, `systeminfo`.
+    pub fn select_tab_by_name(&mut self, name: &str) {
+        if let Some(tab) = SettingsTab::ALL
+            .iter()
+            .find(|t| format!("{t:?}").eq_ignore_ascii_case(name))
+        {
+            self.active_tab = *tab;
+        }
+    }
 }
 
 impl SettingsTab {
@@ -172,7 +190,6 @@ enum SettingsAction {
     RecordShortcut(ShortcutSlot),
     ResetShortcut(ShortcutSlot),
     ToggleTopbarScreenshot,
-    ToggleIconGlass,
     SelectTab(SettingsTab),
     TogglePanelPosition,
     ToggleShowWorkspaces,
@@ -232,8 +249,6 @@ enum SettingsAction {
     CycleDefaultBrowser,
     CycleDefaultFileManager,
     OpenAutostartFile,
-    CheckUpdates,
-    InstallUpdates,
     ToggleAdShield,
     UpdateAdShieldList,
     FocusAdShieldInput,
@@ -271,7 +286,8 @@ pub struct SettingsState {
     pub ram_summary: String,
     pub disk_summary: String,
     pub input_devices: Vec<String>,
-    pub update_status: String,
+    /// Installed OKay DE version (Settings → About).
+    pub installed_version: crate::system_backends::InstalledVersion,
     pub adshield_domain_input: String,
     pub adshield_input_focused: bool,
     /// Shortcut slot waiting for the next key chord.
@@ -315,7 +331,7 @@ impl Default for SettingsState {
             ram_summary: String::new(),
             disk_summary: String::new(),
             input_devices: Vec::new(),
-            update_status: "Check GitHub (h3v3n/okay-de) for updates".to_string(),
+            installed_version: crate::system_backends::installed_version(),
             adshield_domain_input: String::new(),
             adshield_input_focused: false,
             recording_shortcut: None,
@@ -465,6 +481,13 @@ pub fn finish_shortcut_recording(state: &mut OkayState, slot: ShortcutSlot, chor
     }
     *own = chord;
     save_all_prefs(state);
+}
+
+/// Applies a dark/light or accent change everywhere outside the settings canvas: the focused
+/// window border and GTK apps (GSettings `color-scheme` + `gtk.css` accent).
+fn theme_changed(state: &mut OkayState) {
+    state.theme.active_border_color = state.panel.accent_f32();
+    crate::session::sync_gtk_theme(state.panel.light_mode, state.panel.accent_rgb());
 }
 
 fn save_all_prefs(state: &OkayState) {
@@ -652,10 +675,6 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
                 state.panel.topbar_screenshot_button = !state.panel.topbar_screenshot_button;
                 save_all_prefs(state);
             }
-            SettingsAction::ToggleIconGlass => {
-                state.panel.desktop_icon_glass = !state.panel.desktop_icon_glass;
-                save_all_prefs(state);
-            }
             SettingsAction::SelectTab(tab) => {
                 state.settings.active_tab = tab;
                 state.settings.wifi_password_prompt = None;
@@ -692,14 +711,14 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
             }
             SettingsAction::SelectAccent(idx) => {
                 state.panel.dynamic_accent = false;
-                state.panel.accent_preset = idx % ACCENT_PRESETS.len();
-                state.theme.active_border_color = state.panel.accent_f32();
+                state.panel.accent_color = ACCENT_PRESETS[idx % ACCENT_PRESETS.len()].1;
+                theme_changed(state);
                 save_all_prefs(state);
             }
             SettingsAction::ToggleDynamicAccent => {
                 state.panel.dynamic_accent = !state.panel.dynamic_accent;
                 state.panel.wallpaper_accent = state.desktop.dominant_accent();
-                state.theme.active_border_color = state.panel.accent_f32();
+                theme_changed(state);
                 save_all_prefs(state);
             }
             SettingsAction::ToggleDockApplications => {
@@ -719,6 +738,7 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
             SettingsAction::SetLightMode(light) => {
                 state.panel.light_mode = light;
                 state.blur_dirty = true;
+                theme_changed(state);
                 save_all_prefs(state);
             }
             SettingsAction::AdjustTopbarHeight(delta) => {
@@ -764,7 +784,7 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
                 state.animations.enabled = cfg.anim_enabled;
                 state.animations.speed = cfg.anim_speed;
                 state.animations.minimize_effect = cfg.minimize_effect;
-                state.theme.active_border_color = state.panel.accent_f32();
+                theme_changed(state);
                 state.desktop.reload();
                 state.retile_workspace();
                 state.blur_dirty = true;
@@ -846,7 +866,8 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
             }
             SettingsAction::CopySystemInfo => {
                 let info = format!(
-                    "OS: {}\nKernel: {}\nCPU: {}\nGPU: {}\nRAM: {}\nDisk: {}",
+                    "OKay DE: {}\nOS: {}\nKernel: {}\nCPU: {}\nGPU: {}\nRAM: {}\nDisk: {}",
+                    state.settings.installed_version.version,
                     state.settings.os_name,
                     state.settings.kernel_ver,
                     state.settings.cpu_model,
@@ -884,7 +905,7 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
                 state.blur_dirty = true;
                 state.panel.wallpaper_accent = state.desktop.dominant_accent();
                 if state.panel.dynamic_accent {
-                    state.theme.active_border_color = state.panel.accent_f32();
+                    theme_changed(state);
                 }
                 save_all_prefs(state);
             }
@@ -893,7 +914,7 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
                 state.blur_dirty = true;
                 state.panel.wallpaper_accent = state.desktop.dominant_accent();
                 if state.panel.dynamic_accent {
-                    state.theme.active_border_color = state.panel.accent_f32();
+                    theme_changed(state);
                 }
                 state
                     .overlays
@@ -1144,10 +1165,6 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
                         .push_notification("Autostart Script", &format!("Opened {}", path.display()));
                 }
             }
-            SettingsAction::CheckUpdates => {
-                state.settings.update_status = "Checking github.com/h3v3n/okay-de...".to_string();
-                crate::worker::dispatch(crate::worker::WorkerRequest::CheckSystemUpdates);
-            }
             SettingsAction::ToggleAdShield => {
                 let next = state.adshield.toggle();
                 state.panel.adshield_enabled = next;
@@ -1186,47 +1203,6 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
                 state.adshield.remove_blacklist_domain(&dom);
                 state.panel.adshield_blacklist = state.adshield.blacklist.clone();
                 save_all_prefs(state);
-            }
-            SettingsAction::InstallUpdates => {
-                let cmd = crate::system_backends::install_system_updates_cmd();
-                let preferred = crate::panel::terminal_program(&state.panel.default_terminal);
-                let okay_term = crate::panel::terminal_program(crate::panel::OKAY_TERM);
-                let terms = [
-                    preferred.as_str(),
-                    okay_term.as_str(),
-                    "foot",
-                    "kitty",
-                    "alacritty",
-                    "wezterm",
-                    "konsole",
-                    "gnome-terminal",
-                    "xterm",
-                ];
-                let mut launched = false;
-                for term in terms {
-                    let ok = if term == "gnome-terminal" {
-                        Command::new(term)
-                            .args(["--", "sh", "-c", &cmd])
-                            .env("WAYLAND_DISPLAY", &state.socket_name)
-                            .spawn()
-                            .is_ok()
-                    } else {
-                        Command::new(term)
-                            .args(["-e", "sh", "-c", &cmd])
-                            .env("WAYLAND_DISPLAY", &state.socket_name)
-                            .spawn()
-                            .is_ok()
-                    };
-                    if ok {
-                        launched = true;
-                        break;
-                    }
-                }
-                state.settings.update_status = if launched {
-                    "GitHub updater launched in terminal".to_string()
-                } else {
-                    "Could not open terminal for GitHub update".to_string()
-                };
             }
         }
         return true;
@@ -1269,6 +1245,16 @@ pub fn render_settings_elements(
         return Vec::new();
     };
 
+    // Keep the whole window on the output (small screens, resolution changes).
+    {
+        let out = output_geo;
+        let max_x = out.loc.x + out.size.w - SETTINGS_WIDTH - ui::space::XS;
+        let max_y = out.loc.y + out.size.h - SETTINGS_HEIGHT - ui::space::XS;
+        let min_y = out.loc.y + state.panel.topbar_h() + ui::space::XS;
+        let p = &mut state.settings.position;
+        p.x = p.x.min(max_x).max(out.loc.x + ui::space::XS);
+        p.y = p.y.min(max_y).max(min_y);
+    }
     state.settings.hit_regions.clear();
     state.settings.slider_tracks.clear();
     let accent = state.panel.accent_rgb();
@@ -1278,88 +1264,109 @@ pub fn render_settings_elements(
     let pointer_y = state.pointer_location.y.round() as i32;
 
     let mut canvas = SettingsCanvas::new(SETTINGS_WIDTH, SETTINGS_HEIGHT);
-    canvas.inner.fill_frosted_backdrop_panel(0, 0, SETTINGS_WIDTH, SETTINGS_HEIGHT, 18);
+    canvas.inner.fill_frosted_backdrop_panel(0, 0, SETTINGS_WIDTH, SETTINGS_HEIGHT, ui::radius::PANEL);
 
     let pal = canvas.pal;
     let fg_prim = pal.fg_primary();
     let fg_sec = pal.fg_secondary();
 
-    // Translucent source-list sidebar slab + hairline divider
-    let sidebar_bg = if pal.light_mode { [255, 255, 255, 110] } else { [255, 255, 255, 9] };
-    canvas.inner.fill_rounded_rect_aa(6, 6, SIDEBAR_WIDTH - 4, SETTINGS_HEIGHT - 12, 13, sidebar_bg);
-    canvas.fill_rect_blend(SIDEBAR_WIDTH + 2, 0, 1, SETTINGS_HEIGHT, pal.divider());
+    // Source-list sidebar: inset slab (radius concentric with the window), hairline divider.
+    let inset = ui::space::XS;
+    let sidebar_bg = if pal.light_mode { [255, 255, 255, 110] } else { [255, 255, 255, 8] };
+    canvas.inner.fill_rounded_rect_aa(
+        inset,
+        inset,
+        SIDEBAR_WIDTH - inset * 2,
+        SETTINGS_HEIGHT - inset * 2,
+        ui::radius::PANEL - inset,
+        sidebar_bg,
+    );
+    canvas.fill_rect_blend(SIDEBAR_WIDTH, 0, 1, SETTINGS_HEIGHT, pal.divider());
 
-    // Top-left traffic light close button (#ff5f57)
-    let close_rect = Rectangle::new((wx + 10, wy + 10).into(), (20, 20).into());
+    // Close button (traffic light), centered in the header band.
+    let close_c = (ui::space::L, HEADER_HEIGHT / 2);
+    let close_rect = Rectangle::new((wx + close_c.0 - 10, wy + close_c.1 - 10).into(), (20, 20).into());
     let close_hovered = rect_contains(close_rect, pointer_x, pointer_y);
-    canvas.fill_circle_aa(20.0, 20.0, 6.5, [255, 95, 87, 255]);
+    let (ccx, ccy) = (close_c.0 as f32, close_c.1 as f32);
+    canvas.fill_circle_aa(ccx, ccy, 6.5, crate::panel::CLOSE_BUTTON_RED);
     if close_hovered {
-        crate::icons::draw_thick_line(&mut canvas.inner, 17.6, 17.6, 22.4, 22.4, 0.7, [90, 20, 16, 230]);
-        crate::icons::draw_thick_line(&mut canvas.inner, 22.4, 17.6, 17.6, 22.4, 0.7, [90, 20, 16, 230]);
+        let mark = [0, 0, 0, 150];
+        crate::icons::draw_thick_line(&mut canvas.inner, ccx - 2.4, ccy - 2.4, ccx + 2.4, ccy + 2.4, 0.7, mark);
+        crate::icons::draw_thick_line(&mut canvas.inner, ccx + 2.4, ccy - 2.4, ccx - 2.4, ccy + 2.4, 0.7, mark);
     }
     state
         .settings
         .hit_regions
         .push((close_rect, SettingsAction::CloseWindow));
 
-    // Pane title (macOS shows the selected category as the window title)
-    canvas.inner.draw_text_bold_px(SIDEBAR_WIDTH + 20, 11, state.settings.active_tab.title(), 17.0, fg_prim);
+    // Pane title: the selected category, aligned with the content column.
+    canvas.inner.draw_text_bold_px(
+        SIDEBAR_WIDTH + ui::space::L,
+        ui::text_y(0, HEADER_HEIGHT, ui::text::TITLE),
+        state.settings.active_tab.title(),
+        ui::text::TITLE,
+        fg_prim,
+    );
 
-    // Smoothly animated selection highlight
+    // Selection: neutral highlight + accent icon badge stays colored; animated between rows.
     let active_idx = SettingsTab::ALL
         .iter()
         .position(|t| *t == state.settings.active_tab)
         .unwrap_or(0);
-    let rows_y0 = HEADER_HEIGHT + 6;
+    let rows_y0 = HEADER_HEIGHT;
+    let row_x = inset + ui::space::XS;
+    let row_w = SIDEBAR_WIDTH - row_x * 2;
     let target_tab_y = (rows_y0 + active_idx as i32 * SIDEBAR_ROW_STEP) as f32;
     state.settings.anim_tab_y += (target_tab_y - state.settings.anim_tab_y) * 0.55;
     if (target_tab_y - state.settings.anim_tab_y).abs() < 0.5 {
         state.settings.anim_tab_y = target_tab_y;
     }
     canvas.inner.fill_rounded_rect_aa(
-        10,
+        row_x,
         state.settings.anim_tab_y.round() as i32,
-        SIDEBAR_WIDTH - 12,
+        row_w,
         SIDEBAR_ROW_H,
-        7,
-        [accent[0], accent[1], accent[2], 235],
+        ui::radius::CONTROL,
+        ui::accent_soft(pal),
     );
 
     for (i, tab) in SettingsTab::ALL.iter().enumerate() {
         let ty = rows_y0 + i as i32 * SIDEBAR_ROW_STEP;
-        let tab_rect = Rectangle::new(
-            (wx + 10, wy + ty).into(),
-            (SIDEBAR_WIDTH - 12, SIDEBAR_ROW_H).into(),
-        );
+        let tab_rect = Rectangle::new((wx + row_x, wy + ty).into(), (row_w, SIDEBAR_ROW_H).into());
         let is_selected = state.settings.active_tab == *tab;
         let hovered = rect_contains(tab_rect, pointer_x, pointer_y);
         if !is_selected && hovered {
-            canvas.inner.fill_rounded_rect_aa(10, ty, SIDEBAR_WIDTH - 12, SIDEBAR_ROW_H, 7, pal.pill_hover());
+            canvas.inner.fill_rounded_rect_aa(row_x, ty, row_w, SIDEBAR_ROW_H, ui::radius::CONTROL, pal.pill_hover());
         }
-        crate::icons::draw_settings_badge(&mut canvas.inner, 18, ty + 5, 20, tab.glyph());
-        let label_fg = if is_selected { contrast_fg(accent) } else { fg_prim };
-        let label = canvas.inner.ellipsize(tab.title(), 13.0, SIDEBAR_WIDTH - 62);
-        canvas.inner.draw_text_px(46, ty + 8, &label, 13.0, label_fg);
+        let badge = 20;
+        crate::icons::draw_settings_badge(&mut canvas.inner, row_x + ui::space::XS, ty + (SIDEBAR_ROW_H - badge) / 2, badge, tab.glyph());
+        let text_x = row_x + ui::space::XS + badge + ui::space::S - 2;
+        let label = canvas.inner.ellipsize(tab.title(), ui::text::LABEL, row_w - (text_x - row_x) - ui::space::XS);
+        let ly = ui::text_y(ty, SIDEBAR_ROW_H, ui::text::LABEL);
+        if is_selected {
+            canvas.inner.draw_text_bold_px(text_x, ly, &label, ui::text::LABEL, fg_prim);
+        } else {
+            canvas.inner.draw_text_px(text_x, ly, &label, ui::text::LABEL, fg_prim);
+        }
         state
             .settings
             .hit_regions
             .push((tab_rect, SettingsAction::SelectTab(*tab)));
     }
 
-    let content_x = SIDEBAR_WIDTH + 20;
-    let mut cy = HEADER_HEIGHT + 14;
+    let content_x = SIDEBAR_WIDTH + ui::space::L;
+    let mut cy = HEADER_HEIGHT + ui::space::XS;
 
     match state.settings.active_tab {
         SettingsTab::Appearance => {
-            let right = content_x + CARD_W - 12;
-            cy -= 4;
+            let right = content_x + CARD_W - ui::space::S;
 
             // ---------------- Appearance ----------------
-            section_label(&mut canvas, content_x, cy, "Appearance");
-            cy += 18;
+            section_label(&mut canvas, content_x, cy, "Theme");
+            cy += SECTION_GAP;
             card_bg(&mut canvas, content_x, cy, CARD_W, ROW_H * 3);
 
-            row_label(&mut canvas, content_x, cy, "Theme");
+            row_label(&mut canvas, content_x, cy, "Mode");
             let segs = segmented_control(
                 &mut canvas,
                 right,
@@ -1390,23 +1397,37 @@ pub fn render_settings_elements(
             cy += ROW_H;
 
             row_label(&mut canvas, content_x, cy, "Accent Color");
-            let n = ACCENT_PRESETS.len() as i32;
-            for (idx, (_, rgb, _)) in ACCENT_PRESETS.iter().enumerate() {
-                let dot_cx = right - 9 - (n - 1 - idx as i32) * 26;
-                let dot_cy = cy + ROW_H / 2;
-                if !state.panel.dynamic_accent && state.panel.accent_preset == idx {
-                    canvas.inner.fill_circle_aa(dot_cx as f32, dot_cy as f32, 10.5, [rgb[0], rgb[1], rgb[2], 150]);
-                    canvas.inner.fill_circle_aa(dot_cx as f32, dot_cy as f32, 9.0, if pal.light_mode { [255, 255, 255, 255] } else { [28, 30, 42, 255] });
-                }
-                canvas.inner.fill_circle_aa(dot_cx as f32, dot_cy as f32, 7.0, [rgb[0], rgb[1], rgb[2], 255]);
-                let hit = Rectangle::new((wx + dot_cx - 13, wy + cy).into(), (26, ROW_H).into());
-                state.settings.hit_regions.push((hit, SettingsAction::SelectAccent(idx)));
+            // Swatches, right-aligned; a custom `accent_color` from the config gets its own
+            // swatch in front. The selected one gets a ring (no filled background).
+            let custom = !ACCENT_PRESETS.iter().any(|(_, rgb)| *rgb == state.panel.accent_color);
+            let mut swatches: Vec<([u8; 3], Option<usize>)> =
+                ACCENT_PRESETS.iter().enumerate().map(|(i, (_, rgb))| (*rgb, Some(i))).collect();
+            if custom {
+                swatches.insert(0, (state.panel.accent_color, None));
             }
-            cy += ROW_H + 14;
+            let pitch = ui::space::L;
+            let n = swatches.len() as i32;
+            let dot_cy = (cy + ROW_H / 2) as f32;
+            for (k, (rgb, preset)) in swatches.into_iter().enumerate() {
+                let dot_cx = right - 10 - (n - 1 - k as i32) * pitch;
+                let selected = !state.panel.dynamic_accent && rgb == state.panel.accent_color;
+                if selected {
+                    let ring = [rgb[0], rgb[1], rgb[2], 255];
+                    canvas.inner.stroke_rounded_rect_aa(dot_cx - 10, dot_cy as i32 - 10, 20, 20, 10, ring);
+                    canvas.inner.stroke_rounded_rect_aa(dot_cx - 9, dot_cy as i32 - 9, 18, 18, 9, ui::with_alpha(ring, 120));
+                }
+                canvas.inner.fill_circle_aa(dot_cx as f32, dot_cy, 7.0, [rgb[0], rgb[1], rgb[2], 255]);
+                canvas.inner.stroke_rounded_rect_aa(dot_cx - 7, dot_cy as i32 - 7, 14, 14, 7, ui::card_border(pal));
+                if let Some(idx) = preset {
+                    let hit = Rectangle::new((wx + dot_cx - pitch / 2, wy + cy).into(), (pitch, ROW_H).into());
+                    state.settings.hit_regions.push((hit, SettingsAction::SelectAccent(idx)));
+                }
+            }
+            cy += ROW_H + SECTION_SPACING;
 
             // ---------------- Wallpaper ----------------
             section_label(&mut canvas, content_x, cy, "Wallpaper");
-            cy += 18;
+            cy += SECTION_GAP;
             let has_custom = crate::desktop::custom_wallpaper_path().is_some_and(|p| p.is_file());
             let mut choices: Vec<(&'static str, &'static str)> = crate::desktop::BuiltinWallpaper::ALL
                 .iter()
@@ -1439,7 +1460,7 @@ pub fn render_settings_elements(
                 }
                 match crate::desktop::wallpaper_thumbnail(key, thumb_w, thumb_h) {
                     Some(px) => blit_rounded_rgba(&mut canvas.inner, tx, ty, thumb_w, thumb_h, 6, &px),
-                    None => canvas.inner.fill_rounded_rect_aa(tx, ty, thumb_w, thumb_h, 6, pal.pill_hover()),
+                    None => canvas.inner.fill_rounded_rect_aa(tx, ty, thumb_w, thumb_h, ui::radius::CONTROL, pal.pill_hover()),
                 }
                 let lw = canvas.measure_text_px(label, 11.0);
                 let lfg = if selected { fg_prim } else { fg_sec };
@@ -1448,11 +1469,11 @@ pub fn render_settings_elements(
                 state.settings.hit_regions.push((hit, SettingsAction::SetWallpaper(key)));
                 tx += thumb_w + thumb_gap;
             }
-            cy += card_h + 14;
+            cy += card_h + SECTION_SPACING;
 
             // ---------------- Desktop & Dock ----------------
             section_label(&mut canvas, content_x, cy, "Desktop & Dock");
-            cy += 18;
+            cy += SECTION_GAP;
             card_bg(&mut canvas, content_x, cy, CARD_W, ROW_H * 6);
 
             let tb_h = state.panel.topbar_h();
@@ -1510,11 +1531,11 @@ pub fn render_settings_elements(
                 }
                 cy += ROW_H;
             }
-            cy += 14;
+            cy += SECTION_SPACING;
 
             // ---------------- Animations ----------------
             section_label(&mut canvas, content_x, cy, "Animations");
-            cy += 18;
+            cy += SECTION_GAP;
             card_bg(&mut canvas, content_x, cy, CARD_W, ROW_H * 2);
 
             row_label(&mut canvas, content_x, cy, "Minimize Effect");
@@ -1553,23 +1574,23 @@ pub fn render_settings_elements(
             row_label(&mut canvas, content_x, cy, "Animation Speed");
             let sync_lbl = format!("Synced to {:.0} Hz", max_refresh_mhz as f64 / 1000.0);
             let lw = canvas.measure_text_px("Animation Speed", 13.0);
-            canvas.inner.draw_text_px(content_x + 14 + lw + 10, cy + (ROW_H - 12) / 2, &sync_lbl, 11.5, fg_sec);
+            canvas.inner.draw_text_px(content_x + ui::space::S + lw + 10, cy + (ROW_H - 12) / 2, &sync_lbl, 11.5, fg_sec);
             let (minus, plus) = stepper(&mut canvas, right, cy);
             let spd_txt = format!("{:.2}×", state.animations.speed);
             let sw = canvas.measure_text_px(&spd_txt, 12.5);
             canvas.inner.draw_text_px(minus.0 - 10 - sw, cy + (ROW_H - 13) / 2, &spd_txt, 12.5, fg_prim);
             state.settings.hit_regions.push((to_global(minus, wx, wy), SettingsAction::AdjustAnimSpeed(-0.25)));
             state.settings.hit_regions.push((to_global(plus, wx, wy), SettingsAction::AdjustAnimSpeed(0.25)));
-            cy += ROW_H + 14;
+            cy += ROW_H + ui::space::S;
 
             // Footer actions (right-aligned)
             let b2_w = 132;
             let b1_w = 132;
             let b2_x = content_x + CARD_W - b2_w;
-            let b1_x = b2_x - 8 - b1_w;
+            let b1_x = b2_x - ui::space::S - b1_w;
             let ptr = pointer_local(pointer_x, pointer_y, wx, wy);
-            push_button(&mut canvas, &mut state.settings, (b1_x, cy, b1_w, 26), (wx, wy), ptr, "Reload Wallpaper", SettingsAction::ReloadWallpaper);
-            push_button(&mut canvas, &mut state.settings, (b2_x, cy, b2_w, 26), (wx, wy), ptr, "Restore Defaults", SettingsAction::ResetPanelDefaults);
+            push_button(&mut canvas, &mut state.settings, (b1_x, cy, b1_w, ui::size::CONTROL + 4), (wx, wy), ptr, "Reload Wallpaper", SettingsAction::ReloadWallpaper);
+            push_button(&mut canvas, &mut state.settings, (b2_x, cy, b2_w, ui::size::CONTROL + 4), (wx, wy), ptr, "Restore Defaults", SettingsAction::ResetPanelDefaults);
         }
 
         SettingsTab::Personalization => {
@@ -1578,7 +1599,7 @@ pub fn render_settings_elements(
 
         SettingsTab::Displays => {
             section_label(&mut canvas, content_x, cy, "Arrangement");
-            cy += 24;
+            cy += SECTION_GAP;
 
             let outputs: Vec<Output> = state.space.outputs().cloned().collect();
             let multi_lbl = if outputs.len() > 1 {
@@ -1589,16 +1610,16 @@ pub fn render_settings_elements(
             canvas.fill_rounded_rect_aa(
                 content_x,
                 cy,
-                506,
+                CARD_W,
                 26,
-                6,
+                ui::radius::CARD,
                 if outputs.len() > 1 {
                     [accent[0], accent[1], accent[2], 42]
                 } else {
-                    [255, 255, 255, 14]
+                    ui::card_fill(canvas.pal)
                 },
             );
-            canvas.draw_text_px(content_x + 12, cy + 6, &multi_lbl, 12.0, [226, 232, 248, 255]);
+            canvas.draw_text_px(content_x + 12, cy + 6, &multi_lbl, 12.0, canvas.pal.fg_primary());
             cy += 34;
 
             for (idx, out) in outputs.iter().take(2).enumerate() {
@@ -1626,7 +1647,7 @@ pub fn render_settings_elements(
                 let has_multi_hz = refreshes.len() > 1;
                 let card_h = if has_multi_res || has_multi_hz { 112 } else { 78 };
 
-                canvas.fill_rounded_rect_aa(content_x, cy, 506, card_h, 8, [28, 28, 44, 245]);
+                canvas.fill_rounded_rect_aa(content_x, cy, CARD_W, card_h, ui::radius::CARD, ui::card_fill(canvas.pal));
                 let title = format!(
                     "Display {}: {}  ·  {}×{} @ {:.0} Hz  ·  at {}, {}",
                     idx + 1,
@@ -1637,9 +1658,9 @@ pub fn render_settings_elements(
                     geo.loc.x,
                     geo.loc.y
                 );
-                canvas.draw_text_px(content_x + 14, cy + 10, &title, 13.0, [238, 240, 252, 255]);
+                canvas.draw_text_px(content_x + ui::space::S, cy + 10, &title, 13.0, canvas.pal.fg_primary());
 
-                canvas.draw_text_px(content_x + 14, cy + 44, "Scale", 12.0, [175, 180, 205, 255]);
+                canvas.draw_text_px(content_x + ui::space::S, cy + 44, "Scale", 12.0, canvas.pal.fg_secondary());
                 for (si, s_val) in [1.0, 1.25, 1.5, 2.0].into_iter().enumerate() {
                     let sx = content_x + 96 + si as i32 * 76;
                     let s_rect = Rectangle::new((wx + sx, wy + cy + 38).into(), (68, 28).into());
@@ -1647,10 +1668,10 @@ pub fn render_settings_elements(
                     let bg = if is_cur {
                         [accent[0], accent[1], accent[2], 255]
                     } else {
-                        [44, 44, 66, 255]
+                        ui::control_fill(canvas.pal)
                     };
-                    let fg = if is_cur { [16, 16, 24, 255] } else { [230, 232, 246, 255] };
-                    canvas.fill_rounded_rect_aa(sx, cy + 38, 68, 28, 5, bg);
+                    let fg = if is_cur { contrast_fg(accent) } else { canvas.pal.fg_primary() };
+                    canvas.fill_rounded_rect_aa(sx, cy + 38, 68, 28, ui::radius::CONTROL, bg);
                     canvas.draw_text_px(sx + 14, cy + 44, &format!("{:.2}x", s_val), 12.0, fg);
                     state
                         .settings
@@ -1661,21 +1682,21 @@ pub fn render_settings_elements(
                 if has_multi_res || has_multi_hz {
                     let ry = cy + 74;
                     if has_multi_res {
-                        let res_rect = Rectangle::new((wx + content_x + 14, wy + ry).into(), (228, 28).into());
-                        canvas.fill_rounded_rect_aa(content_x + 14, ry, 228, 28, 6, [44, 44, 66, 255]);
+                        let res_rect = Rectangle::new((wx + content_x + ui::space::S, wy + ry).into(), (228, 28).into());
+                        canvas.fill_rounded_rect_aa(content_x + ui::space::S, ry, 228, 28, ui::radius::CONTROL, ui::control_fill(canvas.pal));
                         let r_lbl = format!("Resolution: {}×{}", geo.size.w, geo.size.h);
-                        canvas.draw_text_px(content_x + 24, ry + 7, &r_lbl, 11.5, [234, 238, 250, 255]);
+                        canvas.draw_text_px(content_x + 24, ry + 7, &r_lbl, 11.5, canvas.pal.fg_primary());
                         state
                             .settings
                             .hit_regions
                             .push((res_rect, SettingsAction::CycleDisplayResolution(idx)));
                     }
                     if has_multi_hz {
-                        let hx = if has_multi_res { content_x + 254 } else { content_x + 14 };
+                        let hx = if has_multi_res { content_x + 254 } else { content_x + ui::space::S };
                         let hz_rect = Rectangle::new((wx + hx, wy + ry).into(), (238, 28).into());
-                        canvas.fill_rounded_rect_aa(hx, ry, 238, 28, 6, [44, 44, 66, 255]);
+                        canvas.fill_rounded_rect_aa(hx, ry, 238, 28, ui::radius::CONTROL, ui::control_fill(canvas.pal));
                         let h_lbl = format!("Refresh Rate: {:.0} Hz", refresh_hz);
-                        canvas.draw_text_px(hx + 12, ry + 7, &h_lbl, 11.5, [234, 238, 250, 255]);
+                        canvas.draw_text_px(hx + 12, ry + 7, &h_lbl, 11.5, canvas.pal.fg_primary());
                         state
                             .settings
                             .hit_regions
@@ -1687,13 +1708,13 @@ pub fn render_settings_elements(
 
             if outputs.len() >= 2 {
                 let swap_rect = Rectangle::new((wx + content_x, wy + cy).into(), (280, 34).into());
-                canvas.fill_rounded_rect_aa(content_x, cy, 280, 34, 6, [44, 44, 68, 255]);
+                canvas.fill_rounded_rect_aa(content_x, cy, 280, 34, ui::radius::CONTROL, ui::control_fill(canvas.pal));
                 canvas.draw_text_px(
                     content_x + 16,
                     cy + 9,
                     "Swap Display Order",
                     13.0,
-                    [238, 240, 252, 255],
+                    canvas.pal.fg_primary(),
                 );
                 state
                     .settings
@@ -1713,30 +1734,30 @@ pub fn render_settings_elements(
             state.settings.hit_regions.push((nl_btn, SettingsAction::ToggleNightLight));
 
             let nl_dec = Rectangle::new((wx + content_x + 250, wy + cy).into(), (122, 32).into());
-            canvas.fill_rounded_rect_aa(content_x + 250, cy, 122, 32, 6, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 266, cy + 8, "Warmer", 11.5, [238, 240, 252, 255]);
+            canvas.fill_rounded_rect_aa(content_x + 250, cy, 122, 32, ui::radius::CONTROL, ui::control_fill(canvas.pal));
+            canvas.draw_text_px(content_x + 266, cy + 8, "Warmer", 11.5, canvas.pal.fg_primary());
             state.settings.hit_regions.push((nl_dec, SettingsAction::AdjustNightLightTemp(-300)));
 
             let nl_inc = Rectangle::new((wx + content_x + 380, wy + cy).into(), (126, 32).into());
-            canvas.fill_rounded_rect_aa(content_x + 380, cy, 126, 32, 6, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 398, cy + 8, "Cooler", 11.5, [238, 240, 252, 255]);
+            canvas.fill_rounded_rect_aa(content_x + 380, cy, 126, 32, ui::radius::CONTROL, ui::control_fill(canvas.pal));
+            canvas.draw_text_px(content_x + 398, cy + 8, "Cooler", 11.5, canvas.pal.fg_primary());
             state.settings.hit_regions.push((nl_inc, SettingsAction::AdjustNightLightTemp(300)));
         }
 
         SettingsTab::Network => {
             section_label(&mut canvas, content_x, cy, "Networks");
-            cy += 28;
+            cy += SECTION_GAP;
 
             canvas.draw_text_px(
                 content_x,
                 cy,
                 &state.settings.wifi_status,
                 13.0,
-                [200, 205, 225, 255],
+                canvas.pal.fg_primary(),
             );
 
             let scan_rect = Rectangle::new((wx + content_x + 380, wy + cy - 6).into(), (126, 28).into());
-            canvas.fill_rounded_rect_aa(content_x + 380, cy - 6, 126, 28, 5, [48, 48, 72, 255]);
+            canvas.fill_rounded_rect_aa(content_x + 380, cy - 6, 126, 28, ui::radius::CONTROL, ui::control_fill(canvas.pal));
             canvas.draw_text_px(
                 content_x + 394,
                 cy,
@@ -1751,54 +1772,54 @@ pub fn render_settings_elements(
             cy += 34;
 
             if let Some((ref target_ssid, ref pw_buf)) = state.settings.wifi_password_prompt {
-                canvas.fill_rounded_rect_aa(content_x, cy, 506, 46, 8, [accent[0], accent[1], accent[2], 36]);
+                canvas.fill_rounded_rect_aa(content_x, cy, CARD_W, 46, ui::radius::CARD, [accent[0], accent[1], accent[2], 36]);
                 let title = format!("Password for {}:", target_ssid);
-                canvas.draw_text_px(content_x + 12, cy + 6, &title, 11.5, [226, 232, 248, 255]);
+                canvas.draw_text_px(content_x + 12, cy + 6, &title, 11.5, canvas.pal.fg_primary());
                 let masked = if pw_buf.is_empty() {
                     "Enter password".to_string()
                 } else {
                     "*".repeat(pw_buf.chars().count().min(28))
                 };
-                canvas.draw_text_px(content_x + 12, cy + 23, &masked, 12.5, [246, 248, 255, 255]);
+                canvas.draw_text_px(content_x + 12, cy + 23, &masked, 12.5, canvas.pal.fg_primary());
 
                 let ok_rect = Rectangle::new((wx + content_x + 344, wy + cy + 9).into(), (74, 28).into());
-                canvas.fill_rounded_rect_aa(content_x + 344, cy + 9, 74, 28, 6, [accent[0], accent[1], accent[2], 235]);
+                canvas.fill_rounded_rect_aa(content_x + 344, cy + 9, 74, 28, ui::radius::CONTROL, [accent[0], accent[1], accent[2], 235]);
                 canvas.draw_text_raw(content_x + 356, cy + 15, "Join", 12.0, contrast_fg(accent));
                 state.settings.hit_regions.push((ok_rect, SettingsAction::SubmitWifiPassword));
 
                 let can_rect = Rectangle::new((wx + content_x + 424, wy + cy + 9).into(), (72, 28).into());
-                canvas.fill_rounded_rect_aa(content_x + 424, cy + 9, 72, 28, 6, [64, 68, 88, 245]);
-                canvas.draw_text_px(content_x + 436, cy + 15, "Cancel", 12.0, [240, 242, 252, 255]);
+                canvas.fill_rounded_rect_aa(content_x + 424, cy + 9, 72, 28, ui::radius::CONTROL, ui::control_fill(canvas.pal));
+                canvas.draw_text_px(content_x + 436, cy + 15, "Cancel", 12.0, canvas.pal.fg_primary());
                 state.settings.hit_regions.push((can_rect, SettingsAction::CancelWifiPassword));
                 cy += 54;
             }
 
             if state.settings.wifi_networks.is_empty() {
-                canvas.fill_rounded_rect_aa(content_x, cy, 506, 64, 6, [28, 28, 42, 240]);
+                canvas.fill_rounded_rect_aa(content_x, cy, CARD_W, 64, ui::radius::CARD, ui::card_fill(canvas.pal));
                 canvas.draw_text_px(
-                    content_x + 14,
+                    content_x + ui::space::S,
                     cy + 22,
                     "No networks found. Click Scan to search again.",
                     13.0,
-                    [165, 170, 195, 255],
+                    canvas.pal.fg_secondary(),
                 );
             } else {
                 for (idx, net) in state.settings.wifi_networks.iter().take(6).enumerate() {
                     let row_y = cy + idx as i32 * 46;
                     let row_bg = if net.in_use {
-                        [42, 52, 68, 250]
+                        ui::control_fill(canvas.pal)
                     } else {
-                        [30, 30, 46, 240]
+                        ui::card_fill(canvas.pal)
                     };
-                    canvas.fill_rounded_rect_aa(content_x, row_y, 506, 40, 6, row_bg);
+                    canvas.fill_rounded_rect_aa(content_x, row_y, CARD_W, 40, ui::radius::CARD, row_bg);
 
                     let ssid_line = format!("{}  ({}%  /  {})", net.ssid, net.signal, net.security);
                     canvas.draw_text_px(
-                        content_x + 14,
+                        content_x + ui::space::S,
                         row_y + 11,
                         &ssid_line,
                         13.5,
-                        [238, 240, 252, 255],
+                        canvas.pal.fg_primary(),
                     );
 
                     let btn_rect = Rectangle::new(
@@ -1806,17 +1827,17 @@ pub fn render_settings_elements(
                         (98, 28).into(),
                     );
                     let (btn_bg, btn_label) = if net.in_use {
-                        ([175, 62, 86, 255], "Disconnect")
+                        (ui::with_alpha(ui::danger(canvas.pal), 200), "Disconnect")
                     } else {
-                        ([52, 86, 72, 255], "Connect")
+                        (ui::control_fill(canvas.pal), "Connect")
                     };
-                    canvas.fill_rounded_rect_aa(content_x + 396, row_y + 6, 98, 28, 5, btn_bg);
+                    canvas.fill_rounded_rect_aa(content_x + 396, row_y + 6, 98, 28, ui::radius::CONTROL, btn_bg);
                     canvas.draw_text_px(
                         content_x + 410,
                         row_y + 11,
                         btn_label,
                         12.5,
-                        [245, 246, 252, 255],
+                        canvas.pal.fg_primary(),
                     );
                     state
                         .settings
@@ -1828,7 +1849,7 @@ pub fn render_settings_elements(
 
         SettingsTab::Bluetooth => {
             section_label(&mut canvas, content_x, cy, "Devices");
-            cy += 30;
+            cy += SECTION_GAP;
 
             let pwr_rect = Rectangle::new((wx + content_x, wy + cy).into(), (340, 34).into());
             let pwr_lbl = if state.settings.bt_powered {
@@ -1852,7 +1873,7 @@ pub fn render_settings_elements(
                 .push((pwr_rect, SettingsAction::ToggleBluetoothPower));
 
             let scan_rect = Rectangle::new((wx + content_x + 356, wy + cy).into(), (150, 34).into());
-            canvas.fill_rounded_rect_aa(content_x + 356, cy, 150, 34, 6, [48, 48, 72, 255]);
+            canvas.fill_rounded_rect_aa(content_x + 356, cy, 150, 34, ui::radius::CONTROL, ui::control_fill(canvas.pal));
             canvas.draw_text_px(
                 content_x + 376,
                 cy + 9,
@@ -1866,29 +1887,29 @@ pub fn render_settings_elements(
                 .push((scan_rect, SettingsAction::RefreshBluetooth));
             cy += 46;
 
-            canvas.draw_text_px(content_x, cy, &state.settings.bt_status, 13.0, [195, 200, 222, 255]);
+            canvas.draw_text_px(content_x, cy, &state.settings.bt_status, 13.0, canvas.pal.fg_secondary());
             cy += 28;
 
             if state.settings.bt_devices.is_empty() {
-                canvas.fill_rounded_rect_aa(content_x, cy, 506, 60, 6, [28, 28, 42, 240]);
+                canvas.fill_rounded_rect_aa(content_x, cy, CARD_W, 60, ui::radius::CARD, ui::card_fill(canvas.pal));
                 canvas.draw_text_px(
-                    content_x + 14,
+                    content_x + ui::space::S,
                     cy + 20,
                     "No devices found. Click Scan to search again.",
                     13.0,
-                    [165, 170, 195, 255],
+                    canvas.pal.fg_secondary(),
                 );
             } else {
                 for (idx, dev) in state.settings.bt_devices.iter().take(5).enumerate() {
                     let ry = cy + idx as i32 * 44;
-                    canvas.fill_rounded_rect_aa(content_x, ry, 506, 38, 6, [30, 30, 46, 240]);
+                    canvas.fill_rounded_rect_aa(content_x, ry, CARD_W, 38, ui::radius::CARD, ui::card_fill(canvas.pal));
                     let line = format!("{}  ({})", dev.name, dev.mac);
-                    canvas.draw_text_px(content_x + 14, ry + 10, &line, 13.0, [238, 240, 252, 255]);
+                    canvas.draw_text_px(content_x + ui::space::S, ry + 10, &line, 13.0, canvas.pal.fg_primary());
 
                     let b_rect = Rectangle::new((wx + content_x + 396, wy + ry + 5).into(), (98, 28).into());
                     let b_lbl = if dev.connected { "Disconnect" } else { "Connect" };
-                    canvas.fill_rounded_rect_aa(content_x + 396, ry + 5, 98, 28, 5, [48, 72, 86, 255]);
-                    canvas.draw_text_px(content_x + 412, ry + 10, b_lbl, 12.0, [242, 244, 252, 255]);
+                    canvas.fill_rounded_rect_aa(content_x + 396, ry + 5, 98, 28, ui::radius::CONTROL, ui::control_fill(canvas.pal));
+                    canvas.draw_text_px(content_x + 412, ry + 10, b_lbl, 12.0, canvas.pal.fg_primary());
                     state
                         .settings
                         .hit_regions
@@ -1906,7 +1927,7 @@ pub fn render_settings_elements(
                 cy,
                 &format!("Output Device: {}", state.settings.audio_sink_name),
                 13.0,
-                [195, 200, 222, 255],
+                canvas.pal.fg_secondary(),
             );
             cy += 30;
 
@@ -1916,11 +1937,11 @@ pub fn render_settings_elements(
                 state.panel.volume_percent,
                 if state.panel.volume_muted { "(Muted)" } else { "" }
             );
-            canvas.draw_text_px(content_x, cy, &out_lbl, 14.0, [238, 240, 252, 255]);
+            canvas.draw_text_px(content_x, cy, &out_lbl, 14.0, canvas.pal.fg_primary());
             cy += 24;
 
             let bar_w = 380;
-            canvas.fill_rounded_rect_aa(content_x, cy + 8, bar_w, 12, 6, [28, 28, 42, 255]);
+            canvas.fill_rounded_rect_aa(content_x, cy + 8, bar_w, 12, ui::radius::CONTROL, ui::card_fill(canvas.pal));
             let fill_w = ((state.panel.volume_percent as f32 / 100.0) * bar_w as f32).round() as i32;
             if fill_w > 2 {
                 canvas.fill_rounded_rect_aa(
@@ -1934,7 +1955,7 @@ pub fn render_settings_elements(
             }
             let knob_x = (content_x + fill_w.clamp(6, bar_w - 6)) as f32;
             canvas.fill_circle_aa(knob_x, (cy + 14) as f32, 9.5, [accent[0], accent[1], accent[2], 235]);
-            canvas.fill_circle_aa(knob_x, (cy + 14) as f32, 7.0, [248, 250, 255, 255]);
+            canvas.fill_circle_aa(knob_x, (cy + 14) as f32, 7.0, canvas.pal.fg_primary());
             let out_track = Rectangle::new((wx + content_x, wy + cy).into(), (bar_w, 28).into());
             state
                 .settings
@@ -1943,8 +1964,8 @@ pub fn render_settings_elements(
 
             let mute_rect = Rectangle::new((wx + content_x + 396, wy + cy).into(), (110, 28).into());
             let mute_lbl = if state.panel.volume_muted { "Unmute" } else { "Mute" };
-            canvas.fill_rounded_rect_aa(content_x + 396, cy, 110, 28, 5, [48, 48, 72, 255]);
-            canvas.draw_text_px(content_x + 414, cy + 6, mute_lbl, 12.5, [238, 240, 252, 255]);
+            canvas.fill_rounded_rect_aa(content_x + 396, cy, 110, 28, ui::radius::CONTROL, ui::control_fill(canvas.pal));
+            canvas.draw_text_px(content_x + 414, cy + 6, mute_lbl, 12.5, canvas.pal.fg_primary());
             state
                 .settings
                 .hit_regions
@@ -1957,10 +1978,10 @@ pub fn render_settings_elements(
                 state.settings.mic_volume,
                 if state.settings.mic_muted { "(Muted)" } else { "" }
             );
-            canvas.draw_text_px(content_x, cy, &mic_lbl, 14.0, [238, 240, 252, 255]);
+            canvas.draw_text_px(content_x, cy, &mic_lbl, 14.0, canvas.pal.fg_primary());
             cy += 24;
 
-            canvas.fill_rounded_rect_aa(content_x, cy + 8, bar_w, 12, 6, [28, 28, 42, 255]);
+            canvas.fill_rounded_rect_aa(content_x, cy + 8, bar_w, 12, ui::radius::CONTROL, ui::card_fill(canvas.pal));
             let mfill_w = ((state.settings.mic_volume as f32 / 100.0) * bar_w as f32).round() as i32;
             if mfill_w > 2 {
                 canvas.fill_rounded_rect_aa(
@@ -1974,7 +1995,7 @@ pub fn render_settings_elements(
             }
             let mknob_x = (content_x + mfill_w.clamp(6, bar_w - 6)) as f32;
             canvas.fill_circle_aa(mknob_x, (cy + 14) as f32, 9.5, [accent[0], accent[1], accent[2], 235]);
-            canvas.fill_circle_aa(mknob_x, (cy + 14) as f32, 7.0, [248, 250, 255, 255]);
+            canvas.fill_circle_aa(mknob_x, (cy + 14) as f32, 7.0, canvas.pal.fg_primary());
             let mic_track = Rectangle::new((wx + content_x, wy + cy).into(), (bar_w, 28).into());
             state
                 .settings
@@ -1983,38 +2004,38 @@ pub fn render_settings_elements(
 
             let mmute_rect = Rectangle::new((wx + content_x + 396, wy + cy).into(), (110, 28).into());
             let mmute_lbl = if state.settings.mic_muted { "Unmute Mic" } else { "Mute Mic" };
-            canvas.fill_rounded_rect_aa(content_x + 396, cy, 110, 28, 5, [48, 48, 72, 255]);
-            canvas.draw_text_px(content_x + 412, cy + 6, mmute_lbl, 12.5, [238, 240, 252, 255]);
+            canvas.fill_rounded_rect_aa(content_x + 396, cy, 110, 28, ui::radius::CONTROL, ui::control_fill(canvas.pal));
+            canvas.draw_text_px(content_x + 412, cy + 6, mmute_lbl, 12.5, canvas.pal.fg_primary());
             state
                 .settings
                 .hit_regions
                 .push((mmute_rect, SettingsAction::ToggleMuteMic));
             cy += 44;
 
-            canvas.draw_text_px(content_x, cy, "Output Devices", 13.5, [222, 226, 244, 255]);
+            canvas.draw_text_px(content_x, cy, "Output Devices", 13.5, canvas.pal.fg_primary());
             cy += 22;
             if state.settings.audio_sinks.is_empty() {
-                canvas.fill_rounded_rect_aa(content_x, cy, 506, 36, 7, [28, 28, 42, 240]);
+                canvas.fill_rounded_rect_aa(content_x, cy, CARD_W, 36, ui::radius::CARD, ui::card_fill(canvas.pal));
                 canvas.draw_text_px(
                     content_x + 12,
                     cy + 10,
                     "Default output device",
                     12.5,
-                    [168, 174, 200, 240],
+                    canvas.pal.fg_secondary(),
                 );
             } else {
                 for sink in state.settings.audio_sinks.iter().take(3) {
-                    let s_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 32).into());
+                    let s_rect = Rectangle::new((wx + content_x, wy + cy).into(), (CARD_W, 32).into());
                     let bg = if sink.is_default {
                         [accent[0], accent[1], accent[2], 52]
                     } else if rect_contains(s_rect, pointer_x, pointer_y) {
-                        [255, 255, 255, 24]
+                        ui::control_hover(canvas.pal)
                     } else {
-                        [28, 28, 42, 240]
+                        ui::card_fill(canvas.pal)
                     };
-                    canvas.fill_rounded_rect_aa(content_x, cy, 506, 32, 7, bg);
+                    canvas.fill_rounded_rect_aa(content_x, cy, CARD_W, 32, ui::radius::CARD, bg);
                     let lbl = truncate_with_ellipsis(&canvas, &sink.name, 12.5, 410);
-                    canvas.draw_text_px(content_x + 12, cy + 8, &lbl, 12.5, [238, 240, 252, 255]);
+                    canvas.draw_text_px(content_x + 12, cy + 8, &lbl, 12.5, canvas.pal.fg_primary());
                     if sink.is_default {
                         canvas.draw_text_px(content_x + 440, cy + 9, "Active", 11.5, [accent[0], accent[1], accent[2], 255]);
                     }
@@ -2029,18 +2050,18 @@ pub fn render_settings_elements(
 
         SettingsTab::MouseKeyboard => {
             section_label(&mut canvas, content_x, cy, "Pointer & Keyboard");
-            cy += 30;
+            cy += SECTION_GAP;
 
             let speed_label = format!(
                 "Pointer Speed: {:.2}×",
                 state.pointer_sensitivity
             );
-            canvas.draw_text_px(content_x, cy, &speed_label, 14.0, [235, 238, 250, 255]);
+            canvas.draw_text_px(content_x, cy, &speed_label, 14.0, canvas.pal.fg_primary());
             cy += 24;
 
             let dec_rect = Rectangle::new((wx + content_x, wy + cy).into(), (36, 30).into());
-            canvas.fill_rounded_rect_aa(content_x, cy, 36, 30, 5, [44, 44, 66, 255]);
-            canvas.draw_text_px(content_x + 14, cy + 6, "-", 15.0, [240, 242, 252, 255]);
+            canvas.fill_rounded_rect_aa(content_x, cy, 36, 30, ui::radius::CONTROL, ui::control_fill(canvas.pal));
+            canvas.draw_text_px(content_x + ui::space::S, cy + 6, "-", 15.0, canvas.pal.fg_primary());
             state
                 .settings
                 .hit_regions
@@ -2048,7 +2069,7 @@ pub fn render_settings_elements(
 
             let bar_x = content_x + 46;
             let bar_w = 360;
-            canvas.fill_rounded_rect_aa(bar_x, cy + 9, bar_w, 12, 6, [28, 28, 42, 255]);
+            canvas.fill_rounded_rect_aa(bar_x, cy + 9, bar_w, 12, ui::radius::CONTROL, ui::card_fill(canvas.pal));
             let norm = ((state.pointer_sensitivity - 0.25) / (2.50 - 0.25)).clamp(0.0, 1.0);
             let fill_w = (norm * bar_w as f64).round() as i32;
             if fill_w > 2 {
@@ -2063,7 +2084,7 @@ pub fn render_settings_elements(
             }
             let pknob_x = (bar_x + fill_w.clamp(6, bar_w - 6)) as f32;
             canvas.fill_circle_aa(pknob_x, (cy + 15) as f32, 9.5, [accent[0], accent[1], accent[2], 235]);
-            canvas.fill_circle_aa(pknob_x, (cy + 15) as f32, 7.0, [248, 250, 255, 255]);
+            canvas.fill_circle_aa(pknob_x, (cy + 15) as f32, 7.0, canvas.pal.fg_primary());
             let speed_track = Rectangle::new((wx + bar_x, wy + cy).into(), (bar_w, 30).into());
             state
                 .settings
@@ -2071,15 +2092,15 @@ pub fn render_settings_elements(
                 .push((speed_track, SliderKind::PointerSpeed));
 
             let inc_rect = Rectangle::new((wx + bar_x + bar_w + 10, wy + cy).into(), (36, 30).into());
-            canvas.fill_rounded_rect_aa(bar_x + bar_w + 10, cy, 36, 30, 5, [44, 44, 66, 255]);
-            canvas.draw_text_px(bar_x + bar_w + 22, cy + 6, "+", 15.0, [240, 242, 252, 255]);
+            canvas.fill_rounded_rect_aa(bar_x + bar_w + 10, cy, 36, 30, ui::radius::CONTROL, ui::control_fill(canvas.pal));
+            canvas.draw_text_px(bar_x + bar_w + 22, cy + 6, "+", 15.0, canvas.pal.fg_primary());
             state
                 .settings
                 .hit_regions
                 .push((inc_rect, SettingsAction::AdjustPointerSpeed(0.15)));
             cy += 42;
 
-            let nat_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 34).into());
+            let nat_rect = Rectangle::new((wx + content_x, wy + cy).into(), (CARD_W, 34).into());
             let nat_label = if state.natural_scroll {
                 "Natural Scrolling: On"
             } else {
@@ -2089,7 +2110,7 @@ pub fn render_settings_elements(
                 &mut canvas,
                 content_x,
                 cy,
-                506,
+                CARD_W,
                 34,
                 nat_label,
                 state.natural_scroll,
@@ -2101,7 +2122,7 @@ pub fn render_settings_elements(
                 .push((nat_rect, SettingsAction::ToggleNaturalScroll));
             cy += 42;
 
-            let accel_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 34).into());
+            let accel_rect = Rectangle::new((wx + content_x, wy + cy).into(), (CARD_W, 34).into());
             let accel_label = if state.pointer_accel_disabled {
                 "Pointer Acceleration: Off"
             } else {
@@ -2111,7 +2132,7 @@ pub fn render_settings_elements(
                 &mut canvas,
                 content_x,
                 cy,
-                506,
+                CARD_W,
                 34,
                 accel_label,
                 state.pointer_accel_disabled,
@@ -2123,12 +2144,12 @@ pub fn render_settings_elements(
                 .push((accel_rect, SettingsAction::TogglePointerAccel));
             cy += 42;
 
-            let kb_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 34).into());
+            let kb_rect = Rectangle::new((wx + content_x, wy + cy).into(), (CARD_W, 34).into());
             let kb_label = format!(
                 "Keyboard Layout: {}",
                 state.settings.xkb_layout.to_uppercase()
             );
-            draw_setting_button(&mut canvas, content_x, cy, 506, 34, &kb_label, true, accent);
+            draw_setting_button(&mut canvas, content_x, cy, CARD_W, 34, &kb_label, true, accent);
             state
                 .settings
                 .hit_regions
@@ -2137,25 +2158,25 @@ pub fn render_settings_elements(
 
             // Scroll Speed + Keyboard Repeat Delay / Rate (applied live to Smithay)
             let ss_lbl = format!("Scroll Speed: {:.2}x", state.panel.scroll_speed);
-            canvas.draw_text_px(content_x, cy + 4, &ss_lbl, 12.0, [225, 228, 245, 255]);
+            canvas.draw_text_px(content_x, cy + 4, &ss_lbl, 12.0, canvas.pal.fg_primary());
             let ss_dec = Rectangle::new((wx + content_x + 170, wy + cy).into(), (32, 24).into());
-            canvas.fill_rounded_rect_aa(content_x + 170, cy, 32, 24, 5, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 182, cy + 4, "-", 13.0, [240, 242, 252, 255]);
+            canvas.fill_rounded_rect_aa(content_x + 170, cy, 32, 24, ui::radius::CONTROL, ui::control_fill(canvas.pal));
+            canvas.draw_text_px(content_x + 182, cy + 4, "-", 13.0, canvas.pal.fg_primary());
             state.settings.hit_regions.push((ss_dec, SettingsAction::AdjustScrollSpeed(-0.25)));
             let ss_inc = Rectangle::new((wx + content_x + 208, wy + cy).into(), (32, 24).into());
-            canvas.fill_rounded_rect_aa(content_x + 208, cy, 32, 24, 5, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 219, cy + 4, "+", 13.0, [240, 242, 252, 255]);
+            canvas.fill_rounded_rect_aa(content_x + 208, cy, 32, 24, ui::radius::CONTROL, ui::control_fill(canvas.pal));
+            canvas.draw_text_px(content_x + 219, cy + 4, "+", 13.0, canvas.pal.fg_primary());
             state.settings.hit_regions.push((ss_inc, SettingsAction::AdjustScrollSpeed(0.25)));
 
             let rp_lbl = format!("Repeat: {}ms / {}/s", state.panel.kb_repeat_delay, state.panel.kb_repeat_rate);
-            canvas.draw_text_px(content_x + 252, cy + 4, &rp_lbl, 12.0, [225, 228, 245, 255]);
+            canvas.draw_text_px(content_x + 252, cy + 4, &rp_lbl, 12.0, canvas.pal.fg_primary());
             let dl_dec = Rectangle::new((wx + content_x + 420, wy + cy).into(), (38, 24).into());
-            canvas.fill_rounded_rect_aa(content_x + 420, cy, 38, 24, 5, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 426, cy + 4, "-ms", 11.0, [240, 242, 252, 255]);
+            canvas.fill_rounded_rect_aa(content_x + 420, cy, 38, 24, ui::radius::CONTROL, ui::control_fill(canvas.pal));
+            canvas.draw_text_px(content_x + 426, cy + 4, "-ms", 11.0, canvas.pal.fg_primary());
             state.settings.hit_regions.push((dl_dec, SettingsAction::AdjustKbRepeatDelay(-25)));
             let rt_inc = Rectangle::new((wx + content_x + 464, wy + cy).into(), (42, 24).into());
-            canvas.fill_rounded_rect_aa(content_x + 464, cy, 42, 24, 5, [44, 46, 68, 255]);
-            canvas.draw_text_px(content_x + 469, cy + 4, "+rate", 11.0, [240, 242, 252, 255]);
+            canvas.fill_rounded_rect_aa(content_x + 464, cy, 42, 24, ui::radius::CONTROL, ui::control_fill(canvas.pal));
+            canvas.draw_text_px(content_x + 469, cy + 4, "+rate", 11.0, canvas.pal.fg_primary());
             state.settings.hit_regions.push((rt_inc, SettingsAction::AdjustKbRepeatRate(5)));
             cy += 34;
 
@@ -2168,8 +2189,8 @@ pub fn render_settings_elements(
             );
             cy += 22;
             for dev in state.settings.input_devices.iter().take(4) {
-                canvas.fill_rounded_rect_aa(content_x, cy, 506, 25, 4, [28, 28, 42, 235]);
-                canvas.draw_text_px(content_x + 10, cy + 5, dev, 12.0, [215, 218, 236, 255]);
+                canvas.fill_rounded_rect_aa(content_x, cy, CARD_W, 25, ui::radius::CARD, ui::card_fill(canvas.pal));
+                canvas.draw_text_px(content_x + 10, cy + 5, dev, 12.0, canvas.pal.fg_primary());
                 cy += 28;
             }
         }
@@ -2178,50 +2199,50 @@ pub fn render_settings_elements(
             section_label(&mut canvas, content_x, cy, "Default Applications");
             cy += 32;
 
-            let term_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 36).into());
+            let term_rect = Rectangle::new((wx + content_x, wy + cy).into(), (CARD_W, 36).into());
             let term_lbl = format!(
                 "Terminal: {}",
                 state.panel.default_terminal
             );
-            draw_setting_button(&mut canvas, content_x, cy, 506, 36, &term_lbl, true, accent);
+            draw_setting_button(&mut canvas, content_x, cy, CARD_W, 36, &term_lbl, true, accent);
             state
                 .settings
                 .hit_regions
                 .push((term_rect, SettingsAction::CycleDefaultTerminal));
             cy += 46;
 
-            let br_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 36).into());
+            let br_rect = Rectangle::new((wx + content_x, wy + cy).into(), (CARD_W, 36).into());
             let br_lbl = format!(
                 "Web Browser: {}",
                 state.panel.default_browser
             );
-            draw_setting_button(&mut canvas, content_x, cy, 506, 36, &br_lbl, true, accent);
+            draw_setting_button(&mut canvas, content_x, cy, CARD_W, 36, &br_lbl, true, accent);
             state
                 .settings
                 .hit_regions
                 .push((br_rect, SettingsAction::CycleDefaultBrowser));
             cy += 46;
 
-            let fm_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 36).into());
+            let fm_rect = Rectangle::new((wx + content_x, wy + cy).into(), (CARD_W, 36).into());
             let fm_lbl = format!(
                 "File Manager: {}",
                 state.panel.default_file_manager
             );
-            draw_setting_button(&mut canvas, content_x, cy, 506, 36, &fm_lbl, true, accent);
+            draw_setting_button(&mut canvas, content_x, cy, CARD_W, 36, &fm_lbl, true, accent);
             state
                 .settings
                 .hit_regions
                 .push((fm_rect, SettingsAction::CycleDefaultFileManager));
             cy += 52;
 
-            let auto_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 36).into());
-            canvas.fill_rounded_rect_aa(content_x, cy, 506, 36, 6, [40, 40, 62, 255]);
+            let auto_rect = Rectangle::new((wx + content_x, wy + cy).into(), (CARD_W, 36).into());
+            canvas.fill_rounded_rect_aa(content_x, cy, CARD_W, 36, ui::radius::CARD, ui::control_fill(canvas.pal));
             canvas.draw_text_px(
-                content_x + 14,
+                content_x + ui::space::S,
                 cy + 10,
                 "Edit Login Items Script",
                 13.0,
-                [238, 240, 252, 255],
+                canvas.pal.fg_primary(),
             );
             state
                 .settings
@@ -2234,7 +2255,7 @@ pub fn render_settings_elements(
                 cy,
                 "Shortcuts: Super+Ret Terminal | Super+D Launcher | Super+I Settings | Super+L Lock",
                 12.0,
-                [160, 165, 190, 255],
+                canvas.pal.fg_secondary(),
             );
             cy += 22;
             canvas.draw_text_px(
@@ -2242,23 +2263,22 @@ pub fn render_settings_elements(
                 cy,
                 "           Super+T Layout | Super+F Fullscreen | Super+A Pin | Super+V Clipboard",
                 12.0,
-                [160, 165, 190, 255],
+                canvas.pal.fg_secondary(),
             );
         }
 
         SettingsTab::SystemInfo => {
-            // "About This Mac"-style hero: brand mark, product name and version.
+            // Hero: brand mark, product name, installed version (no self-updater: OKay DE is
+            // updated together with the system).
+            let ver = state.settings.installed_version.clone();
             let hero_cx = content_x + CARD_W / 2;
-            crate::icons::draw_okay_logo(&mut canvas.inner, hero_cx as f32, (cy + 34) as f32, 32.0, accent);
-            let name_w = canvas.inner.measure_text_bold_px("OKay DE", 20.0);
-            canvas.inner.draw_text_bold_px(hero_cx - name_w / 2, cy + 74, "OKay DE", 20.0, fg_prim);
-            let ver = "Version 0.2.0";
-            let ver_w = canvas.measure_text_px(ver, 12.0);
-            canvas.inner.draw_text_px(hero_cx - ver_w / 2, cy + 100, ver, 12.0, fg_sec);
-            cy += 124;
-
-            section_label(&mut canvas, content_x, cy, "This Computer");
-            cy += 26;
+            crate::icons::draw_okay_logo(&mut canvas.inner, hero_cx as f32, (cy + 32) as f32, 32.0, accent);
+            let name_w = canvas.inner.measure_text_bold_px("OKay DE", ui::text::TITLE + 3.0);
+            canvas.inner.draw_text_bold_px(hero_cx - name_w / 2, cy + 72, "OKay DE", ui::text::TITLE + 3.0, fg_prim);
+            let ver_line = format!("Version {}", ver.version);
+            let ver_w = canvas.measure_text_px(&ver_line, ui::text::LABEL);
+            canvas.inner.draw_text_px(hero_cx - ver_w / 2, cy + 98, &ver_line, ui::text::LABEL, fg_sec);
+            cy += 98 + ui::space::L + ui::space::S;
 
             let outputs_summary: String = state
                 .space
@@ -2269,9 +2289,9 @@ pub fn render_settings_elements(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-
+            let desktop = format!("OKay DE {} · {}", ver.version, ver.source);
             let rows = [
-                ("Desktop", "OKay DE 0.2.0 (Smithay 0.7.0 / Wayland)"),
+                ("Desktop", desktop.as_str()),
                 ("Operating System", &state.settings.os_name),
                 ("Kernel", &state.settings.kernel_ver),
                 ("Processor", &state.settings.cpu_model),
@@ -2282,79 +2302,45 @@ pub fn render_settings_elements(
                 ("Displays", &outputs_summary),
             ];
 
-            for (label, val) in rows {
-                let lines = wrap_text_two_lines(&canvas, val, 12.0, 336);
-                let row_h = if lines.len() > 1 { 38 } else { 29 };
-                canvas.fill_rounded_rect_aa(content_x, cy, 506, row_h, 6, [28, 28, 42, 240]);
-                canvas.draw_text_px(
-                    content_x + 12,
-                    cy + 7,
-                    label,
-                    12.0,
-                    [160, 165, 190, 255],
-                );
-                for (li, line_txt) in lines.iter().enumerate() {
-                    canvas.draw_text_px(
-                        content_x + 158,
-                        cy + 6 + li as i32 * 15,
-                        line_txt,
-                        12.0,
-                        [238, 240, 252, 255],
-                    );
+            section_label(&mut canvas, content_x, cy, "This Computer");
+            cy += SECTION_GAP;
+            // Value column starts after the widest label; values may wrap to two lines.
+            let value_x = content_x + ui::space::S + 140;
+            let value_w = CARD_W - (value_x - content_x) - ui::space::S;
+            let laid: Vec<(&str, Vec<String>)> = rows
+                .iter()
+                .map(|(label, val)| (*label, wrap_text_two_lines(&canvas, val, ui::text::LABEL, value_w)))
+                .collect();
+            let line_h = 16;
+            let row_hs: Vec<i32> = laid.iter().map(|(_, l)| ROW_H + (l.len() as i32 - 1).max(0) * line_h).collect();
+            card_bg(&mut canvas, content_x, cy, CARD_W, row_hs.iter().sum());
+            for (idx, ((label, lines), rh)) in laid.iter().zip(&row_hs).enumerate() {
+                if idx > 0 {
+                    card_separator(&mut canvas, content_x, cy, CARD_W);
                 }
-                cy += row_h + 3;
+                let first_y = ui::text_y(cy, ROW_H, ui::text::LABEL);
+                canvas.inner.draw_text_px(content_x + ui::space::S, first_y, label, ui::text::LABEL, fg_sec);
+                for (li, line_txt) in lines.iter().enumerate() {
+                    canvas.inner.draw_text_px(value_x, first_y + li as i32 * line_h, line_txt, ui::text::LABEL, fg_prim);
+                }
+                cy += rh;
             }
-
-            // System Updates bar
-            cy += 4;
-            canvas.fill_rounded_rect_aa(content_x, cy, 506, 42, 8, [34, 38, 54, 245]);
-            let upd_txt = truncate_with_ellipsis(&canvas, &state.settings.update_status, 12.0, 188);
-            canvas.draw_text_px(content_x + 12, cy + 14, &upd_txt, 12.0, [226, 232, 248, 255]);
-
-            let chk_rect = Rectangle::new((wx + content_x + 210, wy + cy + 7).into(), (92, 28).into());
-            canvas.fill_rounded_rect_aa(content_x + 210, cy + 7, 92, 28, 6, [52, 56, 78, 255]);
-            let chk_w = canvas.measure_text_px("Check Now", 11.5);
-            canvas.draw_text_px(content_x + 210 + (92 - chk_w) / 2, cy + 14, "Check Now", 11.5, [238, 240, 252, 255]);
-            state
-                .settings
-                .hit_regions
-                .push((chk_rect, SettingsAction::CheckUpdates));
-
-            let cp_rect = Rectangle::new((wx + content_x + 308, wy + cy + 7).into(), (86, 28).into());
-            canvas.fill_rounded_rect_aa(content_x + 308, cy + 7, 86, 28, 6, [52, 56, 78, 255]);
-            let cp_w = canvas.measure_text_px("Copy Info", 11.5);
-            canvas.draw_text_px(content_x + 308 + (86 - cp_w) / 2, cy + 14, "Copy Info", 11.5, [238, 240, 252, 255]);
-            state
-                .settings
-                .hit_regions
-                .push((cp_rect, SettingsAction::CopySystemInfo));
-
-            let inst_rect = Rectangle::new((wx + content_x + 400, wy + cy + 7).into(), (96, 28).into());
-            canvas.fill_rounded_rect_aa(
-                content_x + 400,
-                cy + 7,
-                96,
-                28,
-                6,
-                [accent[0], accent[1], accent[2], 235],
+            cy += ui::space::S;
+            let btn_w = 96;
+            push_button(
+                &mut canvas,
+                &mut state.settings,
+                (content_x + CARD_W - btn_w, cy, btn_w, ui::size::CONTROL + 4),
+                (wx, wy),
+                pointer_local(pointer_x, pointer_y, wx, wy),
+                "Copy Info",
+                SettingsAction::CopySystemInfo,
             );
-            let inst_w = canvas.measure_text_px("Update", 11.5);
-            canvas.draw_text_raw(
-                content_x + 400 + (96 - inst_w) / 2,
-                cy + 14,
-                "Update",
-                11.5,
-                contrast_fg(accent),
-            );
-            state
-                .settings
-                .hit_regions
-                .push((inst_rect, SettingsAction::InstallUpdates));
         }
 
         SettingsTab::Shortcuts => {
             section_label(&mut canvas, content_x, cy, "Shortcuts");
-            cy += 28;
+            cy += SECTION_GAP;
 
             let bindings: &[(&str, &str)] = &[
                 ("Super + Enter", "Open Terminal"),
@@ -2389,13 +2375,13 @@ pub fn render_settings_elements(
                 let rx = content_x + col as i32 * (col_w + 10);
                 let ry = cy + row as i32 * row_h;
 
-                canvas.fill_rounded_rect_aa(rx, ry, col_w, row_h - 4, 7, [255, 255, 255, 14]);
+                canvas.fill_rounded_rect_aa(rx, ry, col_w, row_h - 4, ui::radius::CONTROL, ui::card_fill(canvas.pal));
                 canvas.fill_rounded_rect_aa(
                     rx + 4,
                     ry + 3,
                     118,
                     row_h - 10,
-                    5,
+                    ui::radius::CONTROL,
                     [accent[0], accent[1], accent[2], 48],
                 );
                 canvas.draw_text_px(
@@ -2405,31 +2391,31 @@ pub fn render_settings_elements(
                     11.0,
                     [accent[0].saturating_add(40), accent[1].saturating_add(40), accent[2].saturating_add(40), 255],
                 );
-                canvas.draw_text_px(rx + 128, ry + 7, desc, 11.5, [232, 236, 248, 255]);
+                canvas.draw_text_px(rx + 128, ry + 7, desc, 11.5, canvas.pal.fg_primary());
             }
 
             let tip_y = cy + 11 * row_h + 6;
-            canvas.fill_rounded_rect_aa(content_x, tip_y, 506, 28, 7, [255, 255, 255, 10]);
+            canvas.fill_rounded_rect_aa(content_x, tip_y, CARD_W, 28, ui::radius::CARD, ui::card_fill(canvas.pal));
             canvas.draw_text_px(
                 content_x + 10,
                 tip_y + 7,
                 "Mouse: Super+LMB Drag | Super+RMB Resize | Title 2xClick Max | F2 Rename Icon",
                 11.0,
-                [172, 180, 206, 255],
+                canvas.pal.fg_secondary(),
             );
         }
 
         SettingsTab::AdShield => {
             section_label(&mut canvas, content_x, cy, "Ad & Tracker Blocking");
-            cy += 28;
+            cy += SECTION_GAP;
 
             // Main Toggle: System-Wide Ad & Tracker Blocker
-            let main_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 36).into());
+            let main_rect = Rectangle::new((wx + content_x, wy + cy).into(), (CARD_W, 36).into());
             draw_setting_button(
                 &mut canvas,
                 content_x,
                 cy,
-                506,
+                CARD_W,
                 36,
                 "System-Wide Ad & Tracker Blocker",
                 state.adshield.enabled,
@@ -2444,8 +2430,8 @@ pub fn render_settings_elements(
                 state.adshield.blocked_count, state.adshield.rules_count, state.adshield.status_msg
             );
             let short_stat = truncate_with_ellipsis(&canvas, &stat_txt, 11.5, 326);
-            canvas.fill_rounded_rect_aa(content_x, cy, 336, 32, 8, [255, 255, 255, 14]);
-            canvas.draw_text_px(content_x + 10, cy + 8, &short_stat, 11.5, [216, 224, 246, 255]);
+            canvas.fill_rounded_rect_aa(content_x, cy, 336, 32, 8, ui::card_fill(canvas.pal));
+            canvas.draw_text_px(content_x + 10, cy + 8, &short_stat, 11.5, canvas.pal.fg_primary());
 
             let upd_rect = Rectangle::new((wx + content_x + 346, wy + cy).into(), (160, 32).into());
             let upd_lbl = if state.adshield.updating {
@@ -2454,12 +2440,12 @@ pub fn render_settings_elements(
                 "Update Lists"
             };
             let upd_bg = if state.adshield.updating {
-                [255, 255, 255, 24]
+                ui::control_hover(canvas.pal)
             } else {
                 [accent[0], accent[1], accent[2], 215]
             };
             let upd_fg = if state.adshield.updating {
-                [200, 206, 224, 230]
+                canvas.pal.fg_primary()
             } else {
                 contrast_fg(accent)
             };
@@ -2474,13 +2460,13 @@ pub fn render_settings_elements(
             cy += 42;
 
             // Custom Whitelist / Blacklist Domain Input
-            canvas.draw_text_px(content_x, cy, "Allowed & Blocked Domains", 12.5, [215, 220, 238, 255]);
+            canvas.draw_text_px(content_x, cy, "Allowed & Blocked Domains", 12.5, canvas.pal.fg_primary());
             cy += 20;
             let inp_rect = Rectangle::new((wx + content_x, wy + cy).into(), (280, 32).into());
             let inp_bg = if state.settings.adshield_input_focused {
-                [36, 40, 58, 250]
+                ui::card_fill(canvas.pal)
             } else {
-                [26, 28, 42, 235]
+                ui::card_fill(canvas.pal)
             };
             canvas.fill_rounded_rect_aa(content_x, cy, 280, 32, 8, inp_bg);
             if state.settings.adshield_input_focused {
@@ -2498,22 +2484,24 @@ pub fn render_settings_elements(
                 state.settings.adshield_domain_input.clone()
             };
             let inp_fg = if state.settings.adshield_domain_input.is_empty() {
-                [146, 154, 182, 220]
+                canvas.pal.fg_secondary()
             } else {
-                [244, 246, 255, 255]
+                canvas.pal.fg_primary()
             };
             let short_inp = truncate_with_ellipsis(&canvas, &inp_txt, 12.0, 260);
             canvas.draw_text_px(content_x + 10, cy + 8, &short_inp, 12.0, inp_fg);
             state.settings.hit_regions.push((inp_rect, SettingsAction::FocusAdShieldInput));
 
-            let wl_btn = Rectangle::new((wx + content_x + 288, wy + cy).into(), (104, 32).into());
-            canvas.fill_rounded_rect_aa(content_x + 288, cy, 104, 32, 8, [64, 178, 128, 210]);
-            canvas.draw_text_bold_px(content_x + 300, cy + 8, "Allow", 11.5, [18, 24, 20, 255]);
+            let wl_btn = Rectangle::new((wx + content_x + 288, wy + cy).into(), (100, 32).into());
+            let ok = ui::success(canvas.pal);
+            canvas.fill_rounded_rect_aa(content_x + 288, cy, 100, 32, ui::radius::CONTROL, ok);
+            canvas.draw_text_bold_raw(content_x + 300, cy + 9, "Allow", 11.5, ui::on_color(ok));
             state.settings.hit_regions.push((wl_btn, SettingsAction::AddAdShieldWhitelist));
 
-            let bl_btn = Rectangle::new((wx + content_x + 400, wy + cy).into(), (106, 32).into());
-            canvas.fill_rounded_rect_aa(content_x + 400, cy, 106, 32, 8, [226, 86, 98, 215]);
-            canvas.draw_text_bold_px(content_x + 412, cy + 8, "Block", 11.5, [255, 246, 248, 255]);
+            let bl_btn = Rectangle::new((wx + content_x + 400, wy + cy).into(), (100, 32).into());
+            let bad = ui::danger(canvas.pal);
+            canvas.fill_rounded_rect_aa(content_x + 400, cy, 100, 32, ui::radius::CONTROL, bad);
+            canvas.draw_text_bold_raw(content_x + 412, cy + 9, "Block", 11.5, ui::on_color(bad));
             state.settings.hit_regions.push((bl_btn, SettingsAction::AddAdShieldBlacklist));
             cy += 40;
 
@@ -2523,24 +2511,24 @@ pub fn render_settings_elements(
                 for dom in state.adshield.whitelist.iter().take(3) {
                     let lbl = format!("WL: {} x", dom.chars().take(14).collect::<String>());
                     let pw = (canvas.measure_text_px(&lbl, 10.5) + 14).min(162);
-                    if px + pw > content_x + 506 {
+                    if px + pw > content_x + CARD_W {
                         break;
                     }
                     let pr = Rectangle::new((wx + px, wy + cy).into(), (pw, 22).into());
-                    canvas.fill_rounded_rect_aa(px, cy, pw, 22, 11, [64, 178, 128, 52]);
-                    canvas.draw_text_px(px + 7, cy + 4, &lbl, 10.5, [156, 242, 198, 255]);
+                    canvas.fill_rounded_rect_aa(px, cy, pw, 22, 11, ui::with_alpha(ui::success(canvas.pal), 46));
+                    canvas.draw_text_raw(px + 7, cy + 4, &lbl, 10.5, ui::success(canvas.pal));
                     state.settings.hit_regions.push((pr, SettingsAction::RemoveAdShieldWhitelist(dom.clone())));
                     px += pw + 6;
                 }
                 for dom in state.adshield.blacklist.iter().take(3) {
                     let lbl = format!("BL: {} x", dom.chars().take(14).collect::<String>());
                     let pw = (canvas.measure_text_px(&lbl, 10.5) + 14).min(162);
-                    if px + pw > content_x + 506 {
+                    if px + pw > content_x + CARD_W {
                         break;
                     }
                     let pr = Rectangle::new((wx + px, wy + cy).into(), (pw, 22).into());
-                    canvas.fill_rounded_rect_aa(px, cy, pw, 22, 11, [226, 86, 98, 58]);
-                    canvas.draw_text_px(px + 7, cy + 4, &lbl, 10.5, [255, 178, 186, 255]);
+                    canvas.fill_rounded_rect_aa(px, cy, pw, 22, 11, ui::with_alpha(ui::danger(canvas.pal), 46));
+                    canvas.draw_text_raw(px + 7, cy + 4, &lbl, 10.5, ui::danger(canvas.pal));
                     state.settings.hit_regions.push((pr, SettingsAction::RemoveAdShieldBlacklist(dom.clone())));
                     px += pw + 6;
                 }
@@ -2548,10 +2536,10 @@ pub fn render_settings_elements(
             }
 
             // Recent Blocked Domains list
-            canvas.draw_text_px(content_x, cy, "Recently Blocked", 12.5, [215, 220, 238, 255]);
+            canvas.draw_text_px(content_x, cy, "Recently Blocked", 12.5, canvas.pal.fg_primary());
             cy += 20;
             if state.adshield.recent_blocked.is_empty() {
-                canvas.fill_rounded_rect_aa(content_x, cy, 506, 42, 10, [255, 255, 255, 10]);
+                canvas.fill_rounded_rect_aa(content_x, cy, CARD_W, 42, ui::radius::CARD, ui::card_fill(canvas.pal));
                 canvas.draw_text_px(
                     content_x + 12,
                     cy + 13,
@@ -2560,16 +2548,16 @@ pub fn render_settings_elements(
                         crate::adshield::LOCAL_DNS_PORT
                     ),
                     11.5,
-                    [156, 164, 190, 230],
+                    canvas.pal.fg_secondary(),
                 );
             } else {
                 let max_rows = ((SETTINGS_HEIGHT - cy - 18) / 26).clamp(1, 8) as usize;
                 for (dom, ts) in state.adshield.recent_blocked.iter().take(max_rows) {
-                    canvas.fill_rounded_rect_aa(content_x, cy, 506, 23, 6, [255, 255, 255, 10]);
+                    canvas.fill_rounded_rect_aa(content_x, cy, CARD_W, 23, ui::radius::CARD, ui::card_fill(canvas.pal));
                     let short_dom = truncate_with_ellipsis(&canvas, dom, 11.5, 410);
-                    canvas.draw_text_px(content_x + 10, cy + 4, &short_dom, 11.5, [238, 240, 252, 255]);
+                    canvas.draw_text_px(content_x + 10, cy + 4, &short_dom, 11.5, canvas.pal.fg_primary());
                     let tw = canvas.measure_text_px(ts, 11.0);
-                    canvas.draw_text_px(content_x + 496 - tw, cy + 5, ts, 11.0, [154, 162, 190, 230]);
+                    canvas.draw_text_px(content_x + 496 - tw, cy + 5, ts, 11.0, canvas.pal.fg_secondary());
                     cy += 26;
                 }
             }
@@ -2578,7 +2566,7 @@ pub fn render_settings_elements(
             section_label(&mut canvas, content_x, cy, "Advanced Options");
             cy += 32;
 
-            canvas.draw_text_px(content_x, cy, "Animation Speed", 13.0, [215, 220, 238, 255]);
+            canvas.draw_text_px(content_x, cy, "Animation Speed", 13.0, canvas.pal.fg_primary());
             cy += 22;
             let presets: [(&str, bool, f32); 3] = [
                 ("Off", false, 1.0),
@@ -2595,7 +2583,7 @@ pub fn render_settings_elements(
             }
             cy += 48;
 
-            canvas.draw_text_px(content_x, cy, "Refresh Rate Limit", 13.0, [215, 220, 238, 255]);
+            canvas.draw_text_px(content_x, cy, "Refresh Rate Limit", 13.0, canvas.pal.fg_primary());
             cy += 22;
             let hz_opts: [(&str, u32); 4] = [
                 ("Auto", 0),
@@ -2612,12 +2600,12 @@ pub fn render_settings_elements(
             }
             cy += 52;
 
-            let rebuild_rect = Rectangle::new((wx + content_x, wy + cy).into(), (506, 32).into());
+            let rebuild_rect = Rectangle::new((wx + content_x, wy + cy).into(), (CARD_W, 32).into());
             draw_setting_button(
                 &mut canvas,
                 content_x,
                 cy,
-                506,
+                CARD_W,
                 32,
                 "Rebuild Icon Cache",
                 true,
@@ -2680,11 +2668,11 @@ pub fn render_settings_elements(
                 cy,
                 "Tip: scroll over sound or brightness to adjust · middle-click sound to mute, the clock for Do Not Disturb",
                 11.0,
-                [160, 168, 194, 235],
+                canvas.pal.fg_secondary(),
             );
             cy += 22;
             let font_info = format!("Active Font: {} (TrueType anti-aliased)", active_font_name());
-            canvas.draw_text_px(content_x, cy, &font_info, 11.5, [155, 160, 185, 255]);
+            canvas.draw_text_px(content_x, cy, &font_info, 11.5, canvas.pal.fg_secondary());
         }
     }
 
@@ -2860,7 +2848,7 @@ impl SettingsCanvas {
 }
 
 /// Settings -> Personalization: cursor packs + recolor engine, screenshot shortcuts and the
-/// desktop icon glass.
+/// menu bar screenshot button.
 fn draw_personalization_tab(
     state: &mut OkayState,
     canvas: &mut SettingsCanvas,
@@ -2948,7 +2936,7 @@ fn draw_personalization_tab(
         let dim = if recolorable { 255 } else { 90 };
         if selected && recolorable {
             canvas.inner.fill_circle_aa(dcx, dcy, 12.0, [accent[0], accent[1], accent[2], 255]);
-            canvas.inner.fill_circle_aa(dcx, dcy, 10.2, if pal.light_mode { [255, 255, 255, 255] } else { [28, 30, 42, 255] });
+            canvas.inner.fill_circle_aa(dcx, dcy, 10.2, if pal.light_mode { [255, 255, 255, 255] } else { ui::card_fill(canvas.pal) });
         }
         match color {
             Some(c) if *id == "default" => {
@@ -3008,7 +2996,7 @@ fn draw_personalization_tab(
 
     row_label(canvas, content_x, cy, "Size");
     let lw = canvas.measure_text_px("Size", 13.0);
-    canvas.inner.draw_text_px(content_x + 14 + lw + 10, cy + (ROW_H - 12) / 2, &format!("{} px", state.panel.cursor_size), 11.5, pal.fg_secondary());
+    canvas.inner.draw_text_px(content_x + ui::space::S + lw + 10, cy + (ROW_H - 12) / 2, &format!("{} px", state.panel.cursor_size), 11.5, pal.fg_secondary());
     let (minus, plus) = stepper(canvas, right, cy);
     state.settings.hit_regions.push((to_global(minus, wx, wy), SettingsAction::AdjustCursorSize(-4)));
     state.settings.hit_regions.push((to_global(plus, wx, wy), SettingsAction::AdjustCursorSize(4)));
@@ -3035,7 +3023,7 @@ fn draw_personalization_tab(
         } else {
             ([255, 255, 255, 18], pal.fg_primary())
         };
-        canvas.inner.fill_rounded_rect_aa(key_rect.0, key_rect.1, key_rect.2, key_rect.3, 7, bg);
+        canvas.inner.fill_rounded_rect_aa(key_rect.0, key_rect.1, key_rect.2, key_rect.3, ui::radius::CONTROL, bg);
         let text = if recording {
             "Press keys... (Esc cancels)".to_string()
         } else {
@@ -3048,7 +3036,7 @@ fn draw_personalization_tab(
         // Reset to default (circular arrow).
         let reset = (right - 26, cy + 5, 26, 24);
         if local_contains(reset, ptr) {
-            canvas.inner.fill_rounded_rect_aa(reset.0, reset.1, reset.2, reset.3, 7, pal.pill_hover());
+            canvas.inner.fill_rounded_rect_aa(reset.0, reset.1, reset.2, reset.3, ui::radius::CONTROL, pal.pill_hover());
         }
         let (rcx, rcy) = ((reset.0 + 13) as f32, (reset.1 + 12) as f32);
         let fgc = pal.fg_secondary();
@@ -3067,15 +3055,6 @@ fn draw_personalization_tab(
     row_label(canvas, content_x, cy, "Show Screenshot Button in Menu Bar");
     toggle_right(canvas, "Topbar Screenshot", right, cy, state.panel.topbar_screenshot_button, accent);
     state.settings.hit_regions.push((to_global((content_x, cy, CARD_W, ROW_H), wx, wy), SettingsAction::ToggleTopbarScreenshot));
-    cy += ROW_H + 14;
-
-    // ---------------- Desktop ----------------
-    section_label(canvas, content_x, cy, "Desktop");
-    cy += 18;
-    card_bg(canvas, content_x, cy, CARD_W, ROW_H);
-    row_label(canvas, content_x, cy, "Frosted Glass Behind Desktop Icons");
-    toggle_right(canvas, "Desktop Icon Glass", right, cy, state.panel.desktop_icon_glass, accent);
-    state.settings.hit_regions.push((to_global((content_x, cy, CARD_W, ROW_H), wx, wy), SettingsAction::ToggleIconGlass));
 }
 
 /// Converts a window-local rect tuple `(x, y, w, h)` to a global logical rectangle.
@@ -3092,38 +3071,34 @@ fn local_contains(r: (i32, i32, i32, i32), p: (i32, i32)) -> bool {
     p.0 >= r.0 && p.0 < r.0 + r.2 && p.1 >= r.1 && p.1 < r.1 + r.3
 }
 
-/// Small uppercase-weight caption above a grouped card ("Appearance", "Desktop & Dock", ...).
+/// Section header above a grouped card ("Theme", "Desktop & Dock", ...): bold, secondary
+/// color, aligned with the row labels inside the card.
 fn section_label(canvas: &mut SettingsCanvas, x: i32, y: i32, text: &str) {
     let col = canvas.pal.fg_secondary();
-    canvas.inner.draw_text_bold_px(x + 4, y, text, 11.5, col);
+    canvas.inner.draw_text_bold_px(x + ui::space::S, y, text, ui::text::SECTION, col);
 }
 
-/// Rounded grouped card with a 1px hairline border (macOS System Settings style).
+/// Grouped card: neutral translucent fill with a 1px border.
 fn card_bg(canvas: &mut SettingsCanvas, x: i32, y: i32, w: i32, h: i32) {
-    let (bg, border) = if canvas.pal.light_mode {
-        ([255, 255, 255, 205], [0, 0, 0, 22])
-    } else {
-        ([255, 255, 255, 13], [255, 255, 255, 26])
-    };
-    canvas.inner.fill_rounded_rect_aa(x, y, w, h, 10, bg);
-    canvas.inner.stroke_rounded_rect_aa(x, y, w, h, 10, border);
+    ui::draw_card(&mut canvas.inner, x, y, w, h, ui::radius::CARD);
 }
 
-/// Thin inset separator between two rows of a card.
+/// Inset separator between two rows of a card.
 fn card_separator(canvas: &mut SettingsCanvas, x: i32, y: i32, w: i32) {
-    let col = if canvas.pal.light_mode { [0, 0, 0, 18] } else { [255, 255, 255, 16] };
-    canvas.inner.fill_rect_blend(x + 12, y, w - 24, 1, col);
+    let col = canvas.pal.divider();
+    canvas.inner.fill_rect_blend(x + ui::space::S, y, w - ui::space::S * 2, 1, col);
 }
 
 /// Left-aligned primary row label, vertically centered in a `ROW_H` row.
 fn row_label(canvas: &mut SettingsCanvas, x: i32, y: i32, text: &str) {
     let col = canvas.pal.fg_primary();
-    canvas.inner.draw_text_px(x + 14, y + (ROW_H - 13) / 2, text, 13.0, col);
+    canvas.inner.draw_text_px(x + ui::space::S, ui::text_y(y, ROW_H, ui::text::LABEL), text, ui::text::LABEL, col);
 }
 
 /// Right-aligned on/off switch inside a row.
 fn toggle_right(canvas: &mut SettingsCanvas, key: &str, right: i32, y: i32, on: bool, accent: [u8; 3]) {
-    crate::panel::draw_animated_toggle_pill(&mut canvas.inner, key, right - 38, y + (ROW_H - 20) / 2, 38, 20, on, accent);
+    let (w, h) = (ui::size::TOGGLE_W, ui::size::TOGGLE_H);
+    crate::panel::draw_animated_toggle_pill(&mut canvas.inner, key, right - w, y + (ROW_H - h) / 2, w, h, on, accent);
 }
 
 /// Right-aligned segmented control (single choice). Returns window-local rects of every segment.
@@ -3137,48 +3112,38 @@ fn segmented_control(
     pointer: (i32, i32),
 ) -> Vec<(i32, i32, i32, i32)> {
     let pal = canvas.pal;
-    let h = 24;
+    let h = ui::size::CONTROL + 4;
     let n = labels.len() as i32;
     let total_w = seg_w * n;
     let x0 = right - total_w;
     let y0 = y + (ROW_H - h) / 2;
-    let track = if pal.light_mode { [0, 0, 0, 16] } else { [255, 255, 255, 20] };
-    canvas.inner.fill_rounded_rect_aa(x0, y0, total_w, h, 7, track);
+    let px = ui::text::CAPTION + 0.5;
+    canvas.inner.fill_rounded_rect_aa(x0, y0, total_w, h, ui::radius::CONTROL, ui::control_fill(pal));
     let mut rects = Vec::with_capacity(labels.len());
     for (i, label) in labels.iter().enumerate() {
         let sx = x0 + i as i32 * seg_w;
         let rect = (sx, y0, seg_w, h);
         let is_sel = i == selected;
+        // Inner thumb: 2px inset, radius = outer - inset (concentric corners).
+        let (tx, ty, tw, th, tr) = (sx + 2, y0 + 2, seg_w - 4, h - 4, ui::radius::CONTROL - 2);
         if is_sel {
-            if pal.light_mode {
-                canvas.inner.fill_rounded_rect_aa(sx + 2, y0 + 3, seg_w - 4, h - 4, 6, [0, 0, 0, 14]);
-                canvas.inner.fill_rounded_rect_aa(sx + 2, y0 + 2, seg_w - 4, h - 4, 6, [255, 255, 255, 255]);
-            } else {
-                canvas.inner.fill_rounded_rect_aa(sx + 2, y0 + 2, seg_w - 4, h - 4, 6, [255, 255, 255, 54]);
-            }
+            let thumb = if pal.light_mode { [255, 255, 255, 255] } else { [255, 255, 255, 40] };
+            canvas.inner.fill_rounded_rect_aa(tx, ty, tw, th, tr, thumb);
+            canvas.inner.stroke_rounded_rect_aa(tx, ty, tw, th, tr, ui::card_border(pal));
         } else {
             if local_contains(rect, pointer) {
-                canvas.inner.fill_rounded_rect_aa(sx + 2, y0 + 2, seg_w - 4, h - 4, 6, pal.pill_hover());
+                canvas.inner.fill_rounded_rect_aa(tx, ty, tw, th, tr, ui::control_hover(pal));
             }
             // Hairline divider between two unselected neighbours
             let next_sel = i + 1 == selected;
             if i + 1 < labels.len() && !next_sel {
-                canvas.inner.fill_rect_blend(sx + seg_w, y0 + 6, 1, h - 12, pal.divider());
+                canvas.inner.fill_rect_blend(sx + seg_w, y0 + 7, 1, h - 14, pal.divider());
             }
         }
         let fg = if is_sel { pal.fg_primary() } else { pal.fg_secondary() };
-        let text = canvas.inner.ellipsize(label, 12.0, seg_w - 10);
-        let tw = if is_sel {
-            canvas.inner.measure_text_bold_px(&text, 12.0)
-        } else {
-            canvas.inner.measure_text_px(&text, 12.0)
-        };
-        let tx = sx + (seg_w - tw) / 2;
-        if is_sel {
-            canvas.inner.draw_text_bold_px(tx, y0 + 5, &text, 12.0, fg);
-        } else {
-            canvas.inner.draw_text_px(tx, y0 + 5, &text, 12.0, fg);
-        }
+        let text = canvas.inner.ellipsize(label, px, seg_w - ui::space::S);
+        let tw = canvas.inner.measure_text_px(&text, px);
+        canvas.inner.draw_text_px(sx + (seg_w - tw) / 2, ui::text_y(y0, h, px), &text, px, fg);
         rects.push(rect);
     }
     rects
@@ -3187,13 +3152,12 @@ fn segmented_control(
 /// Right-aligned `- / +` stepper. Returns window-local rects `(minus, plus)`.
 fn stepper(canvas: &mut SettingsCanvas, right: i32, y: i32) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
     let pal = canvas.pal;
-    let bw = 26;
-    let bh = 22;
+    let bw = 28;
+    let bh = ui::size::CONTROL;
     let by = y + (ROW_H - bh) / 2;
     let plus = (right - bw, by, bw, bh);
     let minus = (right - bw * 2 - 1, by, bw, bh);
-    let bg = if pal.light_mode { [0, 0, 0, 16] } else { [255, 255, 255, 20] };
-    canvas.inner.fill_rounded_rect_aa(minus.0, by, bw * 2 + 1, bh, 6, bg);
+    canvas.inner.fill_rounded_rect_aa(minus.0, by, bw * 2 + 1, bh, ui::radius::CONTROL, ui::control_fill(pal));
     canvas.inner.fill_rect_blend(plus.0 - 1, by + 5, 1, bh - 10, pal.divider());
     let fg = pal.fg_primary();
     let mcx = (minus.0 + bw / 2) as f32;
@@ -3221,23 +3185,24 @@ fn slider_row(
 ) {
     let pal = canvas.pal;
     row_label(canvas, x, y, label);
-    let lw = canvas.measure_text_px(label, 13.0);
-    canvas.inner.draw_text_px(x + 14 + lw + 10, y + (ROW_H - 12) / 2, value, 11.5, pal.fg_secondary());
+    let lw = canvas.measure_text_px(label, ui::text::LABEL);
+    // Value as helper text sharing the label's baseline.
+    let value_y = ui::text_y(y, ROW_H, ui::text::LABEL) + ((ui::text::LABEL - ui::text::CAPTION) * 0.85).round() as i32;
+    canvas.inner.draw_text_px(x + ui::space::S + lw + ui::space::XS, value_y, value, ui::text::CAPTION, pal.fg_secondary());
 
-    let right = x + CARD_W - 12;
+    let right = x + CARD_W - ui::space::S;
     let (minus, plus) = stepper(canvas, right, y);
-    let track_w = 170;
-    let track_x = minus.0 - 12 - track_w;
+    let track_w = 168;
+    let track_x = minus.0 - ui::space::S - track_w;
     let track_y = y + ROW_H / 2 - 2;
-    let rail = if pal.light_mode { [0, 0, 0, 26] } else { [255, 255, 255, 30] };
-    canvas.inner.fill_rounded_rect_aa(track_x, track_y, track_w, 4, 2, rail);
+    canvas.inner.fill_rounded_rect_aa(track_x, track_y, track_w, 4, 2, ui::control_hover(pal));
     let fill = (norm.clamp(0.0, 1.0) * track_w as f64).round() as i32;
     if fill > 0 {
         canvas.inner.fill_rounded_rect_aa(track_x, track_y, fill.max(4), 4, 2, [accent[0], accent[1], accent[2], 255]);
     }
-    let knob = (track_x + fill.clamp(7, track_w - 7)) as f32;
-    canvas.inner.fill_circle_aa(knob, (track_y + 3) as f32, 8.0, [0, 0, 0, 34]);
-    canvas.inner.fill_circle_aa(knob, (track_y + 2) as f32, 7.5, [252, 252, 255, 255]);
+    let knob = (track_x + fill.clamp(8, track_w - 8)) as f32;
+    canvas.inner.fill_circle_aa(knob, (track_y + 3) as f32, 8.5, [0, 0, 0, 40]);
+    canvas.inner.fill_circle_aa(knob, (track_y + 2) as f32, 8.0, [255, 255, 255, 255]);
 
     settings.slider_tracks.push((
         Rectangle::new((wx + track_x, wy + y + (ROW_H - 22) / 2).into(), (track_w, 22).into()),
@@ -3260,16 +3225,14 @@ fn push_button(
 ) {
     let pal = canvas.pal;
     let hovered = local_contains(rect, pointer);
-    let (bg, border) = if pal.light_mode {
-        (if hovered { [255, 255, 255, 255] } else { [255, 255, 255, 220] }, [0, 0, 0, 30])
-    } else {
-        (if hovered { [255, 255, 255, 34] } else { [255, 255, 255, 20] }, [255, 255, 255, 30])
-    };
-    canvas.inner.fill_rounded_rect_aa(rect.0, rect.1, rect.2, rect.3, 7, bg);
-    canvas.inner.stroke_rounded_rect_aa(rect.0, rect.1, rect.2, rect.3, 7, border);
-    let text = canvas.inner.ellipsize(label, 12.0, rect.2 - 12);
-    let tw = canvas.measure_text_px(&text, 12.0);
-    canvas.inner.draw_text_px(rect.0 + (rect.2 - tw) / 2, rect.1 + (rect.3 - 13) / 2, &text, 12.0, pal.fg_primary());
+    let bg = if hovered { ui::control_hover(pal) } else { ui::control_fill(pal) };
+    let r = ui::radius::CONTROL;
+    canvas.inner.fill_rounded_rect_aa(rect.0, rect.1, rect.2, rect.3, r, bg);
+    canvas.inner.stroke_rounded_rect_aa(rect.0, rect.1, rect.2, rect.3, r, ui::card_border(pal));
+    let px = ui::text::LABEL - 0.5;
+    let text = canvas.inner.ellipsize(label, px, rect.2 - ui::space::S);
+    let tw = canvas.measure_text_px(&text, px);
+    canvas.inner.draw_text_px(rect.0 + (rect.2 - tw) / 2, ui::text_y(rect.1, rect.3, px), &text, px, pal.fg_primary());
     settings.hit_regions.push((to_global(rect, wx, wy), action));
 }
 
@@ -3285,9 +3248,9 @@ fn draw_setting_button(
 ) {
     // Grouped card row: hairline-bordered card, label on the left, switch aligned right
     card_bg(canvas, x, y, w, h);
-    let pill_w = 38;
-    let pill_h = 20;
-    let pill_x = x + w - pill_w - 10;
+    let pill_w = ui::size::TOGGLE_W;
+    let pill_h = ui::size::TOGGLE_H;
+    let pill_x = x + w - pill_w - ui::space::S;
     let pill_y = y + (h - pill_h) / 2;
     crate::panel::draw_animated_toggle_pill(
         &mut canvas.inner,
@@ -3300,8 +3263,8 @@ fn draw_setting_button(
         accent,
     );
     let col = canvas.pal.fg_primary();
-    let text = canvas.inner.ellipsize(label, 13.0, w - pill_w - 34);
-    canvas.inner.draw_text_px(x + 12, y + (h - 13) / 2, &text, 13.0, col);
+    let text = canvas.inner.ellipsize(label, ui::text::LABEL, w - pill_w - ui::space::L * 2);
+    canvas.inner.draw_text_px(x + ui::space::S, ui::text_y(y, h, ui::text::LABEL), &text, ui::text::LABEL, col);
 }
 
 fn read_os_release() -> String {

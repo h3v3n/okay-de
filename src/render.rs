@@ -75,6 +75,7 @@ pub fn collect_output_elements(
     state.desktop.set_selection(&state.panel.wallpaper);
     state.panel.wallpaper_accent = state.desktop.dominant_accent();
     crate::panel::set_active_m3_palette(state.panel.material_palette());
+    crate::panel::set_active_window_radius(state.panel.window_corner_radius);
     state.animations.tick(
         state.panel.launcher_open,
         state.overlays.calendar_open,
@@ -168,15 +169,15 @@ pub fn collect_output_elements(
     let mut bg_elements: Vec<OkayRenderElements> = Vec::new();
     let layer_map = layer_map_for_output(output);
 
-    // 2a. Blurred desktop backdrop (wallpaper + background layers only) for the icon glass tiles
-    //     and for okay-term windows that ask for blur-behind.
+    // 2a. Blurred desktop backdrop (wallpaper + background layers only) for okay-term windows
+    //     that ask for blur-behind.
     //     Cached: re-blurred only when the wallpaper revision, the background layer set or the
     //     output size changes (animated background layers refresh at 2 Hz).
     let term_blur = crate::blur::okay_term_wants_blur()
         && state.space.elements().any(|w| {
             state.workspaces.is_visible(w) && crate::panel::window_app_id(w) == "okay-term"
         });
-    if term_blur || (state.overlays.show_desktop_icons && state.panel.desktop_icon_glass) {
+    if term_blur {
         let mut backdrop: Vec<OkayRenderElements> = Vec::new();
         let mut key: u64 = state.desktop.revision.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut live = false;

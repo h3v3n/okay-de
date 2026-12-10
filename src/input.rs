@@ -1002,7 +1002,7 @@ fn move_pointer_to(state: &mut OkayState, pos: Point<f64, Logical>, time_msec: u
                         .and_then(|o| state.space.output_geometry(&o))
                         .map(|g| g.loc.y)
                         .unwrap_or(0);
-                    let min_y = out_top + top_bar_h + crate::state::TITLEBAR_HEIGHT - win_geo.loc.y;
+                    let min_y = out_top + top_bar_h + crate::state::titlebar_height(&window) - win_geo.loc.y;
                     if new_loc.y < min_y {
                         new_loc.y = min_y;
                     }
@@ -1060,7 +1060,7 @@ fn move_pointer_to(state: &mut OkayState, pos: Point<f64, Logical>, time_msec: u
                             .and_then(|o| state.space.output_geometry(&o))
                             .map(|g| g.loc.y)
                             .unwrap_or(0);
-                        let min_y = out_top + top_bar_h + crate::state::TITLEBAR_HEIGHT - win_geo.loc.y;
+                        let min_y = out_top + top_bar_h + crate::state::titlebar_height(&window) - win_geo.loc.y;
                         if candidate_y < min_y {
                             candidate_y = min_y;
                             clamped_h = (initial_size.h - (candidate_y - initial_window_loc.y)).max(120);

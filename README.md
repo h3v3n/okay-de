@@ -104,7 +104,7 @@ Options: `-d DIR` (working directory), `-e CMD ARGS…`, `-T TITLE`, `--hold`, `
 ## Personalization: cursors & screenshots
 
 **Settings → Personalization** holds the cursor pack, colour and size, the screenshot shortcuts (click a shortcut and
-press the new key combination), the optional topbar Screenshot button and the desktop icon glass.
+press the new key combination) and the optional topbar Screenshot button.
 
 Cursor packs are loaded from `~/.local/share/okay-de/cursors/<pack>/` (plus `cursors/packs/` in the repo and
 `/usr/share/okay-de/cursors/`); installed Xcursor themes are listed too. A vector pack is a folder with SVGs and a

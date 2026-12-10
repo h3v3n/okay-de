@@ -48,6 +48,17 @@ use smithay::{
 
 pub const TITLEBAR_HEIGHT: i32 = 28;
 
+/// Height of the OKay server-side titlebar drawn above `window`: 0 for self-decorated X11
+/// windows (Steam, Discord, borderless games), so they fill their maximized / tiled / snapped
+/// area completely instead of leaving an empty strip above them.
+pub fn titlebar_height(window: &Window) -> i32 {
+    if window.client_decorated() {
+        0
+    } else {
+        TITLEBAR_HEIGHT
+    }
+}
+
 /// Backend callback validating a client dmabuf against the renderer (returns `true` if importable).
 pub type DmabufImportHook = Box<dyn FnMut(&smithay::backend::allocator::dmabuf::Dmabuf) -> bool>;
 
@@ -794,6 +805,7 @@ impl OkayState {
         let Some(id) = window.surface_id() else {
             return;
         };
+        let tb = titlebar_height(window);
         let output_geo = self
             .output_under_pointer()
             .or_else(|| self.space.outputs().next().cloned())
@@ -806,13 +818,10 @@ impl OkayState {
                 .saved_geometries
                 .remove(&id)
                 .unwrap_or_else(|| Rectangle::new((output_geo.loc.x + 80, output_geo.loc.y + 60).into(), (800, 600).into()));
-            let top_pad = if self.panel.dock_mode || self.panel.panel_top {
-                self.panel.topbar_h()
-            } else {
-                0
-            };
+            // `effective_work_area()` already starts below the top bar.
+        let top_pad = 0;
             let win_geo = window.geometry();
-            let min_y = output_geo.loc.y + top_pad + TITLEBAR_HEIGHT - win_geo.loc.y;
+            let min_y = output_geo.loc.y + top_pad + tb - win_geo.loc.y;
             if restore.loc.y < min_y {
                 restore.loc.y = min_y;
             }
@@ -825,34 +834,55 @@ impl OkayState {
                     .insert(id.clone(), Rectangle::new(loc, window.geometry().size));
             }
             self.workspaces.maximized.insert(id);
-            let top_pad = if self.panel.dock_mode || self.panel.panel_top {
-                self.panel.topbar_h()
-            } else {
-                0
-            };
-            let bot_pad = if self.panel.dock_mode {
-                // Dock auto-hides whenever a window is maximized so the window uses full height
-                0
-            } else if !self.panel.panel_top {
-                36
-            } else {
-                0
-            };
-            let win_geo = window.geometry();
-            let target_loc = Point::from((
-                output_geo.loc.x - win_geo.loc.x,
-                output_geo.loc.y + top_pad + TITLEBAR_HEIGHT - win_geo.loc.y,
-            ));
-            let target_size = Size::from((
-                output_geo.size.w,
-                (output_geo.size.h - top_pad - bot_pad - TITLEBAR_HEIGHT).max(120),
-            ));
-            self.space.map_element(window.clone(), target_loc, true);
-            crate::window::configure_window(window, Some(target_size), &[xdg_toplevel::State::Maximized], &[]);
+            self.apply_maximized_geometry(window, output_geo);
         }
     }
 
     /// Toggles minimized state for `window` with **Magic Lamp (Genie)** or ScaleGlide animation!
+    /// Maps `window` over the work area (below its own titlebar, if it has one) as maximized.
+    fn apply_maximized_geometry(&mut self, window: &Window, output_geo: Rectangle<i32, Logical>) {
+        let tb = titlebar_height(window);
+        // `effective_work_area()` already starts below the top bar.
+        let top_pad = 0;
+        let bot_pad = if self.panel.dock_mode {
+            // Dock auto-hides whenever a window is maximized so the window uses full height
+            0
+        } else if !self.panel.panel_top {
+            36
+        } else {
+            0
+        };
+        let win_geo = window.geometry();
+        let target_loc = Point::from((
+            output_geo.loc.x - win_geo.loc.x,
+            output_geo.loc.y + top_pad + tb - win_geo.loc.y,
+        ));
+        let target_size = Size::from((
+            output_geo.size.w,
+            (output_geo.size.h - top_pad - bot_pad - tb).max(120),
+        ));
+        self.space.map_element(window.clone(), target_loc, true);
+        crate::window::configure_window(window, Some(target_size), &[xdg_toplevel::State::Maximized], &[]);
+    }
+
+    /// Re-applies the compositor layout to `window` after its decoration mode changed
+    /// (X11 `_MOTIF_WM_HINTS`): maximized windows get their full area again, tiled ones retile.
+    pub fn refit_window_layout(&mut self, window: &Window) {
+        if self.workspaces.is_fullscreen(window) {
+            return;
+        }
+        if self.workspaces.is_maximized(window) {
+            let output_geo = self
+                .output_under_pointer()
+                .or_else(|| self.space.outputs().next().cloned())
+                .map(|o| self.effective_work_area(&o))
+                .unwrap_or_else(|| Rectangle::from_size((1280, 720).into()));
+            self.apply_maximized_geometry(window, output_geo);
+        } else {
+            self.retile_workspace();
+        }
+    }
+
     pub fn toggle_minimize_window(&mut self, window: &Window) {
         let Some(id) = window.surface_id() else {
             return;
@@ -880,8 +910,8 @@ impl OkayState {
             .unwrap_or_else(|| Point::from((output_geo.loc.x + 120, output_geo.loc.y + 80)));
         let win_geo = window.geometry();
         let local_rect = Rectangle::new(
-            win_loc - output_geo.loc + win_geo.loc - Point::from((0, TITLEBAR_HEIGHT)),
-            (win_geo.size.w.max(120), win_geo.size.h + TITLEBAR_HEIGHT).into(),
+            win_loc - output_geo.loc + win_geo.loc - Point::from((0, titlebar_height(window))),
+            (win_geo.size.w.max(120), win_geo.size.h + titlebar_height(window)).into(),
         );
         let accent = self.panel.accent_rgb();
 
@@ -927,13 +957,11 @@ impl OkayState {
         &self,
         output_geo: Rectangle<i32, Logical>,
         zone: SnapZone,
+        tb: i32,
     ) -> Rectangle<i32, Logical> {
         let gap = self.panel.window_gaps;
-        let top_bar_pad = if self.panel.dock_mode || self.panel.panel_top {
-            self.panel.topbar_h()
-        } else {
-            0
-        };
+        // `effective_work_area()` already starts below the top bar.
+        let top_bar_pad = 0;
         let bot_bar_pad = if self.panel.dock_mode && !self.panel.dock_autohide {
             self.panel.dock_h() + crate::panel::DOCK_MARGIN + 4
         } else if !self.panel.dock_mode && !self.panel.panel_top {
@@ -943,33 +971,33 @@ impl OkayState {
         };
         if zone == SnapZone::Maximize {
             return Rectangle::new(
-                (output_geo.loc.x, output_geo.loc.y + top_bar_pad + TITLEBAR_HEIGHT).into(),
+                (output_geo.loc.x, output_geo.loc.y + top_bar_pad + tb).into(),
                 (
                     output_geo.size.w,
-                    (output_geo.size.h - top_bar_pad - TITLEBAR_HEIGHT).max(120),
+                    (output_geo.size.h - top_bar_pad - tb).max(120),
                 )
                     .into(),
             );
         }
         let ax = output_geo.loc.x + gap;
-        let ay = output_geo.loc.y + top_bar_pad + gap + TITLEBAR_HEIGHT;
+        let ay = output_geo.loc.y + top_bar_pad + gap + tb;
         let aw = (output_geo.size.w - gap * 2).max(200);
         let ah =
-            (output_geo.size.h - top_bar_pad - bot_bar_pad - gap * 2 - TITLEBAR_HEIGHT).max(200);
+            (output_geo.size.h - top_bar_pad - bot_bar_pad - gap * 2 - tb).max(200);
         let half_w = (aw - gap) / 2;
-        let half_h = (ah - gap - TITLEBAR_HEIGHT) / 2;
+        let half_h = (ah - gap - tb) / 2;
 
         let (nx, ny, nw, nh) = match zone {
             SnapZone::LeftHalf => (ax, ay, half_w, ah),
             SnapZone::RightHalf => (ax + half_w + gap, ay, half_w, ah),
-            SnapZone::BottomHalf => (ax, ay + half_h + gap + TITLEBAR_HEIGHT, aw, half_h),
+            SnapZone::BottomHalf => (ax, ay + half_h + gap + tb, aw, half_h),
             SnapZone::TopLeftQuarter => (ax, ay, half_w, half_h),
             SnapZone::TopRightQuarter => (ax + half_w + gap, ay, half_w, half_h),
-            SnapZone::BottomLeftQuarter => (ax, ay + half_h + gap + TITLEBAR_HEIGHT, half_w, half_h),
+            SnapZone::BottomLeftQuarter => (ax, ay + half_h + gap + tb, half_w, half_h),
             SnapZone::BottomRightQuarter => {
-                (ax + half_w + gap, ay + half_h + gap + TITLEBAR_HEIGHT, half_w, half_h)
+                (ax + half_w + gap, ay + half_h + gap + tb, half_w, half_h)
             }
-            SnapZone::Maximize => (output_geo.loc.x, output_geo.loc.y + top_bar_pad + TITLEBAR_HEIGHT, output_geo.size.w, (output_geo.size.h - top_bar_pad - TITLEBAR_HEIGHT).max(120)),
+            SnapZone::Maximize => (output_geo.loc.x, output_geo.loc.y + top_bar_pad + tb, output_geo.size.w, (output_geo.size.h - top_bar_pad - tb).max(120)),
         };
         Rectangle::new((nx, ny).into(), (nw.max(120), nh.max(90)).into())
     }
@@ -981,6 +1009,7 @@ impl OkayState {
     ) -> Option<(SnapZone, Rectangle<i32, Logical>)> {
         let out = self.output_under_pointer()?;
         let geo = self.space.output_geometry(&out)?;
+        let work = self.effective_work_area(&out);
         let px = pos.x.round() as i32;
         let py = pos.y.round() as i32;
         let top_thresh = geo.loc.y + self.panel.topbar_h() + 12;
@@ -1007,7 +1036,8 @@ impl OkayState {
             None
         }?;
 
-        let rect = self.compute_snap_rect(geo, zone);
+        // Preview shows the whole window frame (titlebar included).
+        let rect = self.compute_snap_rect(work, zone, 0);
         Some((zone, rect))
     }
 
@@ -1035,10 +1065,11 @@ impl OkayState {
                 continue;
             };
             let geo = window.geometry();
+            let tb = titlebar_height(window);
             let x0 = win_loc.x + geo.loc.x;
-            let y0 = win_loc.y + geo.loc.y - TITLEBAR_HEIGHT;
+            let y0 = win_loc.y + geo.loc.y - tb;
             let w = geo.size.w.max(120);
-            let h = geo.size.h + TITLEBAR_HEIGHT;
+            let h = geo.size.h + tb;
             let x1 = x0 + w;
             let y1 = y0 + h;
 
@@ -1052,7 +1083,7 @@ impl OkayState {
             let top = (py - y0).abs() <= border;
 
             // Never steal clicks on the titlebar Traffic Lights (`[x]`, `[-]`, `[+]`)
-            if py >= y0 + 2 && py < y0 + TITLEBAR_HEIGHT && px >= x0 + 6 && px <= x0 + 66 {
+            if tb > 0 && py >= y0 + 2 && py < y0 + tb && px >= x0 + 6 && px <= x0 + 66 {
                 return None;
             }
 
@@ -1093,11 +1124,12 @@ impl OkayState {
             .map(|o| self.effective_work_area(&o))
             .unwrap_or_else(|| Rectangle::from_size((1280, 720).into()));
 
-        let rect = self.compute_snap_rect(output_geo, zone);
+        let rect = self.compute_snap_rect(output_geo, zone, titlebar_height(window));
+        let loc = rect.loc - window.geometry().loc;
         if let Some(old_loc) = self.space.element_location(window) {
-            self.animations.on_window_moved(id, old_loc, rect.loc);
+            self.animations.on_window_moved(id, old_loc, loc);
         }
-        self.space.map_element(window.clone(), rect.loc, true);
+        self.space.map_element(window.clone(), loc, true);
         crate::window::configure_window(window, Some(rect.size), &[], &[xdg_toplevel::State::Maximized]);
     }
 
@@ -1148,11 +1180,8 @@ impl OkayState {
         }
 
         let gap = self.panel.window_gaps;
-        let top_bar_pad = if self.panel.dock_mode || self.panel.panel_top {
-            self.panel.topbar_h()
-        } else {
-            0
-        };
+        // `effective_work_area()` already starts below the top bar.
+        let top_bar_pad = 0;
         let bot_bar_pad = if self.panel.dock_mode && !self.panel.dock_autohide {
             self.panel.dock_h() + crate::panel::DOCK_MARGIN + 4
         } else if !self.panel.dock_mode && !self.panel.panel_top {
@@ -1160,101 +1189,62 @@ impl OkayState {
         } else {
             0
         };
+        // Cells are computed as outer frames (titlebar included); each window then gets its
+        // content rect below its own titlebar, which is 0 px for self-decorated X11 windows.
         let area_x = output_geo.loc.x + gap;
-        let area_y = output_geo.loc.y + top_bar_pad + gap + TITLEBAR_HEIGHT;
+        let area_y = output_geo.loc.y + top_bar_pad + gap;
         let area_w = (output_geo.size.w - gap * 2).max(200);
-        let area_h =
-            (output_geo.size.h - top_bar_pad - bot_bar_pad - gap * 2 - TITLEBAR_HEIGHT).max(200);
+        let area_h = (output_geo.size.h - top_bar_pad - bot_bar_pad - gap * 2).max(200);
 
+        let mut cells: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(n);
         if n == 1 {
-            let win = &windows[0];
-            if let Some(old_loc) = self.space.element_location(win) {
-                if let Some(t_id) = win.surface_id() {
-                    self.animations.on_window_moved(
-                        t_id,
-                        old_loc,
-                        Point::from((area_x, area_y)),
-                    );
-                }
-            }
-            self.space.map_element(win.clone(), (area_x, area_y), false);
-            crate::window::configure_window(win, Some((area_w, area_h).into()), &[], &[]);
-            return;
-        }
-
-        if self.workspaces.active_layout() == LayoutMode::Dwindle {
-            let mut rx = area_x;
-            let mut ry = area_y;
-            let mut rw = area_w;
-            let mut rh = area_h;
-
-            for (i, win) in windows.iter().enumerate() {
-                let is_last = i + 1 == n;
-                let (wx, wy, ww, wh) = if is_last {
-                    (rx, ry, rw, rh)
+            cells.push((area_x, area_y, area_w, area_h));
+        } else if self.workspaces.active_layout() == LayoutMode::Dwindle {
+            let (mut rx, mut ry, mut rw, mut rh) = (area_x, area_y, area_w, area_h);
+            for i in 0..n {
+                if i + 1 == n {
+                    cells.push((rx, ry, rw, rh));
                 } else if i % 2 == 0 {
-                    let ratio = if i == 0 {
-                        self.workspaces.master_ratio
-                    } else {
-                        0.5
-                    };
+                    let ratio = if i == 0 { self.workspaces.master_ratio } else { 0.5 };
                     let w_half = ((rw - gap) as f32 * ratio).round() as i32;
-                    let res = (rx, ry, w_half.max(120), rh);
+                    cells.push((rx, ry, w_half.max(120), rh));
                     rx += w_half + gap;
                     rw = (rw - w_half - gap).max(120);
-                    res
                 } else {
-                    let h_half = ((rh - gap - TITLEBAR_HEIGHT).max(80)) / 2;
-                    let res = (rx, ry, rw, h_half);
-                    ry += h_half + gap + TITLEBAR_HEIGHT;
-                    rh = (rh - h_half - gap - TITLEBAR_HEIGHT).max(80);
-                    res
-                };
-
-                if let Some(old_loc) = self.space.element_location(win) {
-                    if let Some(t_id) = win.surface_id() {
-                        self.animations.on_window_moved(
-                            t_id,
-                            old_loc,
-                            Point::from((wx, wy)),
-                        );
-                    }
+                    let h_half = ((rh - gap).max(80 + TITLEBAR_HEIGHT)) / 2;
+                    cells.push((rx, ry, rw, h_half));
+                    ry += h_half + gap;
+                    rh = (rh - h_half - gap).max(80 + TITLEBAR_HEIGHT);
                 }
-                self.space.map_element(win.clone(), (wx, wy), false);
-                crate::window::configure_window(win, Some((ww.max(100), wh.max(80)).into()), &[], &[]);
             }
-            return;
+        } else {
+            // Master-Stack layout with adjustable master_ratio
+            let master_w = (((area_w - gap) as f32) * self.workspaces.master_ratio)
+                .round()
+                .clamp(160.0, (area_w - gap - 160).max(160) as f32) as i32;
+            let stack_w = (area_w - master_w - gap).max(120);
+            let stack_count = (n - 1) as i32;
+            let cell_h = (area_h + gap) / stack_count;
+            cells.push((area_x, area_y, master_w, area_h));
+            for idx in 0..stack_count {
+                cells.push((area_x + master_w + gap, area_y + idx * cell_h, stack_w, cell_h - gap));
+            }
         }
 
-        // Master-Stack layout with adjustable master_ratio
-        let master_w = (((area_w - gap) as f32) * self.workspaces.master_ratio)
-            .round()
-            .clamp(160.0, (area_w - gap - 160).max(160) as f32) as i32;
-        let stack_w = (area_w - master_w - gap).max(120);
-        let stack_count = (n - 1) as i32;
-
-        for (i, win) in windows.iter().enumerate() {
-            let (wx, wy, ww, wh) = if i == 0 {
-                (area_x, area_y, master_w, area_h)
-            } else {
-                let idx = (i - 1) as i32;
-                let cell_h = (area_h + gap) / stack_count;
-                let ch = (cell_h - gap - TITLEBAR_HEIGHT).max(80);
-                let actual_y = area_y + idx * (ch + TITLEBAR_HEIGHT + gap);
-                (area_x + master_w + gap, actual_y, stack_w, ch)
-            };
-
+        for (win, (cx, cy, cw, ch)) in windows.iter().zip(cells) {
+            let tb = titlebar_height(win);
+            // The element location is the surface origin; subtract the client's geometry offset
+            // (GTK shadows) so the *visible* window lands on the cell.
+            let off = win.geometry().loc;
+            let (wx, wy) = (cx - off.x, cy + tb - off.y);
+            let (ww, wh) = (cw.max(100), (ch - tb).max(80));
             if let Some(old_loc) = self.space.element_location(win) {
                 if let Some(t_id) = win.surface_id() {
-                    self.animations.on_window_moved(
-                        t_id,
-                        old_loc,
-                        Point::from((wx, wy)),
-                    );
+                    self.animations.on_window_moved(t_id, old_loc, Point::from((wx, wy)));
                 }
             }
             self.space.map_element(win.clone(), (wx, wy), false);
-            crate::window::configure_window(win, Some((ww.max(100), wh.max(80)).into()), &[], &[]);
+            crate::window::configure_window(win, Some((ww, wh).into()), &[], &[]);
         }
     }
 
@@ -1362,21 +1352,20 @@ impl OkayState {
             .or_else(|| self.space.outputs().next().cloned())
             .map(|o| self.effective_work_area(&o))
             .unwrap_or_else(|| Rectangle::from_size((1280, 720).into()));
-        let top_pad = if self.panel.dock_mode || self.panel.panel_top {
-            self.panel.topbar_h()
-        } else {
-            0
-        };
+        // `effective_work_area()` already starts below the top bar.
+        let top_pad = 0;
         let bot_pad = if self.panel.dock_mode && !self.panel.dock_autohide {
             self.panel.dock_h() + crate::panel::DOCK_MARGIN + 4
         } else {
             0
         };
         let win_geo = win.geometry();
+        let tb = titlebar_height(&win);
         let usable_h = (output_geo.size.h - top_pad - bot_pad).max(160);
-        let nx = output_geo.loc.x + (output_geo.size.w - win_geo.size.w) / 2;
-        let ny = (output_geo.loc.y + top_pad + TITLEBAR_HEIGHT + (usable_h - win_geo.size.h - TITLEBAR_HEIGHT) / 2)
-            .max(output_geo.loc.y + top_pad + TITLEBAR_HEIGHT);
+        let nx = output_geo.loc.x + (output_geo.size.w - win_geo.size.w) / 2 - win_geo.loc.x;
+        let ny = (output_geo.loc.y + top_pad + tb + (usable_h - win_geo.size.h - tb) / 2)
+            .max(output_geo.loc.y + top_pad + tb)
+            - win_geo.loc.y;
         self.workspaces.maximized.remove(&id);
         if let Some(old_loc) = self.space.element_location(&win) {
             self.animations
@@ -1730,6 +1719,9 @@ impl OkayState {
 
             if px >= tb_x && px < tb_x + tb_w && py >= win_loc.y + geo.loc.y && py < win_loc.y + geo.loc.y + geo.size.h {
                 return false;
+            }
+            if window.client_decorated() {
+                continue;
             }
 
             if px >= tb_x && px < tb_x + tb_w && py >= tb_y && py < tb_y + TITLEBAR_HEIGHT {

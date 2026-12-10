@@ -19,6 +19,10 @@ use smithay::{
 #[derive(Default)]
 struct X11RequestedSize(std::sync::Mutex<Option<Size<i32, Logical>>>);
 
+/// Last seen `geometry().loc` (client-side shadow/CSD offset), see `take_geometry_offset_change`.
+#[derive(Default)]
+struct LastGeometryOffset(std::sync::Mutex<Option<smithay::utils::Point<i32, Logical>>>);
+
 pub trait WindowExt {
     /// `ObjectId` of the window's root `wl_surface` (stable window identity).
     fn surface_id(&self) -> Option<ObjectId>;
@@ -37,6 +41,10 @@ pub trait WindowExt {
     fn requested_x11_size(&self) -> Option<Size<i32, Logical>>;
     /// Sets the X11 `_NET_WM_STATE` bits the compositor controls.
     fn set_x11_state(&self, maximized: Option<bool>, fullscreen: Option<bool>);
+    /// True once each time the client's geometry offset (`geometry().loc`, e.g. GTK shadows)
+    /// differs from the last call. Layout code places the *visible* window, so a new offset means
+    /// tiled / maximized windows must be laid out again.
+    fn take_geometry_offset_change(&self) -> bool;
 }
 
 impl WindowExt for Window {
@@ -110,6 +118,19 @@ impl WindowExt for Window {
         self.user_data()
             .get::<X11RequestedSize>()
             .and_then(|slot| *slot.0.lock().unwrap())
+    }
+
+    fn take_geometry_offset_change(&self) -> bool {
+        let loc = self.geometry().loc;
+        let data = self.user_data();
+        data.insert_if_missing_threadsafe(LastGeometryOffset::default);
+        let Some(slot) = data.get::<LastGeometryOffset>() else {
+            return false;
+        };
+        let mut last = slot.0.lock().unwrap();
+        let changed = last.is_some_and(|l| l != loc);
+        *last = Some(loc);
+        changed
     }
 
     fn set_x11_state(&self, maximized: Option<bool>, fullscreen: Option<bool>) {

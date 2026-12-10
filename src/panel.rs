@@ -32,19 +32,36 @@ use crate::{animation::MinimizeEffect, render::OkayRenderElements, state::OkaySt
 pub const PANEL_HEIGHT: i32 = 28;
 pub const DOCK_HEIGHT: i32 = 62;
 pub const DOCK_MARGIN: i32 = 10;
+/// Semantic window-control colors (same in every theme, like the system close button).
+pub const CLOSE_BUTTON_RED: [u8; 4] = [255, 95, 87, 255];
 const MENU_WIDTH: i32 = 700;
 const MENU_HEADER_HEIGHT: i32 = 88;
 const MENU_FOOTER_HEIGHT: i32 = 58;
 const MENU_PADDING: i32 = 16;
 
-/// Accent color presets: `(Name, [R, G, B], linear [f32; 4])`.
-pub const ACCENT_PRESETS: [(&str, [u8; 3], [f32; 4]); 6] = [
-    ("Lavender", [201, 160, 220], [0.788, 0.627, 0.863, 1.0]),
-    ("Sky Blue", [137, 180, 250], [0.537, 0.706, 0.980, 1.0]),
-    ("Emerald", [166, 227, 161], [0.651, 0.890, 0.631, 1.0]),
-    ("Coral", [243, 139, 168], [0.953, 0.545, 0.659, 1.0]),
-    ("Amber", [249, 226, 175], [0.976, 0.886, 0.686, 1.0]),
-    ("Crimson", [235, 111, 146], [0.922, 0.435, 0.573, 1.0]),
+/// OKsavi brand green: the default `accent_color`.
+pub const DEFAULT_ACCENT: [u8; 3] = [0x3d, 0xdc, 0x84];
+
+/// Quick-pick accent swatches shown in Settings → Appearance (`(Name, [R, G, B])`).
+/// Picking one stores its color in `accent_color`; any `#rrggbb` works in the config.
+pub const ACCENT_PRESETS: [(&str, [u8; 3]); 7] = [
+    ("Green", DEFAULT_ACCENT),
+    ("Blue", [0x4a, 0x90, 0xe8]),
+    ("Purple", [0x9b, 0x7b, 0xe8]),
+    ("Pink", [0xe8, 0x6b, 0xa8]),
+    ("Orange", [0xf0, 0x8c, 0x3c]),
+    ("Red", [0xe5, 0x53, 0x5f]),
+    ("Graphite", [0x8e, 0x8e, 0x96]),
+];
+
+/// Colors of the retired `accent_preset = N` config key (kept so old configs keep their look).
+const LEGACY_ACCENT_PRESETS: [[u8; 3]; 6] = [
+    [201, 160, 220],
+    [137, 180, 250],
+    [166, 227, 161],
+    [243, 139, 168],
+    [249, 226, 175],
+    [235, 111, 146],
 ];
 
 /// Surface material for OKay DE chrome (live-switchable in System Settings → Appearance).
@@ -177,6 +194,19 @@ pub fn set_active_m3_palette(pal: MaterialPalette) {
 
 pub fn active_m3_palette() -> MaterialPalette {
     ACTIVE_M3_PALETTE.with(|c| c.get())
+}
+
+/// Window corner radius for this frame (`window_corner_radius`), shared by the window clip and
+/// the server-side titlebar so their corners always match.
+static ACTIVE_WINDOW_RADIUS: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(crate::ui::radius::WINDOW_DEFAULT);
+
+pub fn set_active_window_radius(r: i32) {
+    ACTIVE_WINDOW_RADIUS.store(r.clamp(0, 24), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn active_window_radius() -> i32 {
+    ACTIVE_WINDOW_RADIUS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone)]
@@ -436,8 +466,6 @@ pub struct PanelState {
     pub screenshot_area_keys: String,
     /// Show a Screenshot button in the top bar status area.
     pub topbar_screenshot_button: bool,
-    /// Frosted squircle glass tiles behind desktop icons.
-    pub desktop_icon_glass: bool,
     /// Active cursor pack directory name (see `cursors.rs`).
     pub cursor_pack: String,
     /// Active cursor color variant: `default`, `green`, `blue`, `purple`, `red`, `pink`, `custom`.
@@ -449,7 +477,9 @@ pub struct PanelState {
     pub hot_corners: [HotCornerAction; 4],
     pub hot_corner_delay_ms: u32,
     pub audio_overamp: bool,
-    pub accent_preset: usize,
+    /// User accent color (`accent_color = "#rrggbb"`); defaults to OKsavi green.
+    pub accent_color: [u8; 3],
+    /// Take the accent from the wallpaper instead of `accent_color`.
     pub dynamic_accent: bool,
     pub appearance_mode: AppearanceMode,
     pub light_mode: bool,
@@ -516,7 +546,7 @@ impl Default for PanelState {
             dock_padding: 8,
             dock_autohide: false,
             target_refresh_hz: 0,
-            window_corner_radius: 18,
+            window_corner_radius: crate::ui::radius::WINDOW_DEFAULT,
             window_opacity: 1.0,
             scroll_speed: 1.0,
             kb_repeat_delay: 250,
@@ -529,7 +559,6 @@ impl Default for PanelState {
             screenshot_full_keys: "Print".to_string(),
             screenshot_area_keys: "Super+Shift+S".to_string(),
             topbar_screenshot_button: false,
-            desktop_icon_glass: true,
             cursor_pack: "macOS".to_string(),
             cursor_variant: "default".to_string(),
             cursor_custom_rgb: [255, 149, 0],
@@ -542,7 +571,7 @@ impl Default for PanelState {
             ],
             hot_corner_delay_ms: 150,
             audio_overamp: false,
-            accent_preset: 1,
+            accent_color: DEFAULT_ACCENT,
             dynamic_accent: false,
             appearance_mode: AppearanceMode::GlassBlur,
             light_mode: false,
@@ -646,7 +675,7 @@ impl PanelState {
                 return wp_rgb;
             }
         }
-        ACCENT_PRESETS[self.accent_preset % ACCENT_PRESETS.len()].1
+        self.accent_color
     }
 
     pub fn accent_f32(&self) -> [f32; 4] {
@@ -665,10 +694,11 @@ impl PanelState {
         let mix = |base: u8, tint: u8, t: f32| -> u8 {
             ((base as f32 * (1.0 - t) + tint as f32 * t).round().clamp(0.0, 255.0)) as u8
         };
-        let t_surf = 0.07;
-        let t_cont = 0.12;
-        let t_out = 0.24;
-        let t_out_var = 0.18;
+        // Surfaces stay (almost) neutral; the accent is reserved for state, not backgrounds.
+        let t_surf = 0.02;
+        let t_cont = 0.03;
+        let t_out = 0.06;
+        let t_out_var = 0.05;
 
         let (base_surf, base_cont, base_out, base_out_var) = if self.light_mode {
             ([242, 245, 252], [232, 237, 248], [130, 140, 166], [176, 186, 210])
@@ -811,7 +841,9 @@ impl PanelState {
                         }
                     }
                     "topbar_screenshot_button" => self.topbar_screenshot_button = val == "true",
-                    "desktop_icon_glass" => self.desktop_icon_glass = val == "true",
+                    // Retired (frosted tiles behind desktop icons were removed); still accepted so
+                    // older config.toml files load unchanged. Dropped on the next save.
+                    "desktop_icon_glass" => {}
                     "cursor_pack" => {
                         if !val.is_empty() {
                             self.cursor_pack = val.to_string();
@@ -843,9 +875,14 @@ impl PanelState {
                     }
                     "audio_overamp" => self.audio_overamp = val == "true",
                     "show_workspaces" => self.show_workspaces = val != "false",
-                    "accent_preset" => {
+                    "accent_color" => match crate::ui::parse_hex_rgb(val) {
+                        Some(rgb) => self.accent_color = rgb,
+                        None => tracing::warn!(value = val, "Invalid accent_color (expected #rrggbb)"),
+                    },
+                    // Retired key; only used when the config has no `accent_color` yet.
+                    "accent_preset" if !content.contains("accent_color") => {
                         if let Ok(idx) = val.parse::<usize>() {
-                            self.accent_preset = idx % ACCENT_PRESETS.len();
+                            self.accent_color = LEGACY_ACCENT_PRESETS[idx % LEGACY_ACCENT_PRESETS.len()];
                         }
                     }
                     "dynamic_accent" => self.dynamic_accent = val == "true",
@@ -970,11 +1007,11 @@ impl PanelState {
             let _ = fs::create_dir_all(parent);
         }
         let mut body = format!(
-            "# OKay DE Configuration\ndock_mode = {}\npanel_top = {}\nshow_workspaces = {}\naccent_preset = {}\ndynamic_accent = {}\nwindow_gaps = {}\npointer_speed = {:.2}\nnatural_scroll = {}\nanimations_enabled = {}\nanimation_speed = {:.2}\nminimize_effect = \"{}\"\ndefault_terminal = \"{}\"\ndefault_browser = \"{}\"\ndefault_file_manager = \"{}\"\nxkb_layout = \"{}\"\n",
+            "# OKay DE Configuration\ndock_mode = {}\npanel_top = {}\nshow_workspaces = {}\naccent_color = \"{}\"\ndynamic_accent = {}\nwindow_gaps = {}\npointer_speed = {:.2}\nnatural_scroll = {}\nanimations_enabled = {}\nanimation_speed = {:.2}\nminimize_effect = \"{}\"\ndefault_terminal = \"{}\"\ndefault_browser = \"{}\"\ndefault_file_manager = \"{}\"\nxkb_layout = \"{}\"\n",
             self.dock_mode,
             self.panel_top,
             self.show_workspaces,
-            self.accent_preset,
+            crate::ui::to_hex_rgb(self.accent_color),
             self.dynamic_accent,
             self.window_gaps,
             pointer_speed,
@@ -1010,7 +1047,6 @@ impl PanelState {
         body.push_str(&format!("screenshot_full_keys = \"{}\"\n", self.screenshot_full_keys));
         body.push_str(&format!("screenshot_area_keys = \"{}\"\n", self.screenshot_area_keys));
         body.push_str(&format!("topbar_screenshot_button = {}\n", self.topbar_screenshot_button));
-        body.push_str(&format!("desktop_icon_glass = {}\n", self.desktop_icon_glass));
         body.push_str(&format!("cursor_pack = \"{}\"\n", self.cursor_pack));
         body.push_str(&format!("cursor_variant = \"{}\"\n", self.cursor_variant));
         let c = self.cursor_custom_rgb;
@@ -2155,10 +2191,8 @@ pub fn render_panel_elements(
                         };
                         let dot_col = if hovered || is_occ {
                             fg_prim
-                        } else if pal.light_mode {
-                            [110, 120, 148, 155]
                         } else {
-                            [134, 140, 166, 155]
+                            crate::ui::with_alpha(fg_sec, 150)
                         };
                         mb.fill_circle_aa(mx as f32 + ww as f32 * 0.5, cy_f, dot_r, dot_col);
                     }
@@ -2184,7 +2218,7 @@ pub fn render_panel_elements(
             mb.fill_rounded_rect_aa(clock_x, 3, clock_w, item_h, item_r, bg);
         }
         let clock_fg = if state.overlays.dnd_enabled {
-            if pal.light_mode { [6, 120, 82, 255] } else { [110, 231, 183, 255] }
+            crate::ui::accent_text(pal)
         } else {
             fg_prim
         };
@@ -2282,7 +2316,7 @@ pub fn render_panel_elements(
                     }
                     StatusItem::AdShield => {
                         let shield_col = if state.adshield.enabled {
-                            if pal.light_mode { [22, 148, 86, 255] } else { [140, 244, 180, 255] }
+                            crate::ui::success(pal)
                         } else {
                             fg_sec
                         };
@@ -2319,7 +2353,7 @@ pub fn render_panel_elements(
                     }
                     StatusItem::Caffeine => {
                         let caf_fg = if state.panel.caffeine_enabled {
-                            if pal.light_mode { [180, 104, 24, 255] } else { [255, 196, 120, 255] }
+                            crate::ui::accent_text(pal)
                         } else {
                             fg_prim
                         };
@@ -2471,9 +2505,9 @@ pub fn render_panel_elements(
                                 24,
                                 24,
                                 6,
-                                if chov { [225, 76, 94, 230] } else { [255, 255, 255, 18] },
+                                if chov { crate::ui::danger(pal) } else { crate::ui::control_fill(pal) },
                             );
-                            tcan.draw_text_px(tw - 30, ry + 7, "x", 11.5, [242, 244, 255, 255]);
+                            tcan.draw_text_px(tw - 30, ry + 7, "x", 11.5, if chov { crate::ui::on_color(crate::ui::danger(pal)) } else { fg_prim });
                             state.panel.hit_regions.push((close_rect, ClickTarget::CloseWindowId(id)));
                         }
                     }
@@ -2543,7 +2577,7 @@ pub fn render_panel_elements(
         let base_icon = state.panel.dock_icon_sz();
         let dock_pad_y = state.panel.dock_pad();
         let dock_h = state.panel.dock_h();
-        let dock_radius = (dock_h / 3).clamp(12, 24);
+        let dock_radius = crate::ui::radius::PANEL.min(dock_h / 2);
         let icon_gap = (base_icon / 5).clamp(6, 14);
         let divider_w = if loose_windows.is_empty() { 0 } else { 18 };
         let dock_pad_x = 16;
@@ -2691,7 +2725,7 @@ pub fn render_panel_elements(
         let mut dx = dock_pill_x_in_canvas + dock_pad_x;
         let mut dock_tooltip: Option<(i32, i32, String)> = None;
         let dot_y = (dock_pill_y_in_canvas + dock_h - 5) as f32;
-        let dot_col = if pal.light_mode { [30, 34, 48, 220] } else { [235, 240, 255, 225] };
+        let dot_col = crate::ui::with_alpha(pal.fg_primary(), 225);
 
         for (pi, pin) in pins.iter().enumerate() {
             let sz = pin_sizes[pi];
@@ -3018,9 +3052,12 @@ pub fn render_panel_elements(
         let bar_w = output_geo.size.w;
         let bar_h = 36;
         let mut canvas = Canvas::new(bar_w, bar_h);
-        canvas.fill_rect(0, 0, bar_w, bar_h, [24, 26, 36, 219]);
+        let tb_pal = active_m3_palette();
+        let surf = tb_pal.surface;
+        canvas.fill_rect(0, 0, bar_w, bar_h, [surf[0], surf[1], surf[2], 222]);
         let line_y = if state.panel.panel_top { bar_h - 1 } else { 0 };
-        canvas.fill_rect_blend(0, line_y, bar_w, 1, [255, 255, 255, 36]);
+        canvas.fill_rect_blend(0, line_y, bar_w, 1, tb_pal.border_edge());
+        let (tb_fg, tb_fill, tb_hover) = (tb_pal.fg_primary(), crate::ui::control_fill(tb_pal), crate::ui::control_hover(tb_pal));
 
         let mut cursor_x = 10;
         let start_w = 66;
@@ -3031,17 +3068,17 @@ pub fn render_panel_elements(
         let start_bg = if state.panel.launcher_open {
             [accent[0], accent[1], accent[2], 255]
         } else if rect_contains(start_global, pointer_x, pointer_y) {
-            [62, 64, 84, 255]
+            tb_hover
         } else {
-            [42, 44, 60, 235]
+            tb_fill
         };
-        canvas.fill_rounded_rect_aa(cursor_x, 4, start_w, bar_h - 8, 7, start_bg);
+        canvas.fill_rounded_rect_aa(cursor_x, 4, start_w, bar_h - 8, crate::ui::radius::CONTROL, start_bg);
         crate::icons::draw_okay_logo(
             &mut canvas,
             (cursor_x + start_w / 2) as f32,
             bar_h as f32 * 0.5,
             (bar_h as f32 * 0.3).clamp(7.0, 11.0),
-            if state.panel.launcher_open { [248, 250, 255] } else { accent },
+            if state.panel.launcher_open { let c = contrast_fg(accent); [c[0], c[1], c[2]] } else { accent },
         );
         state
             .panel
@@ -3062,16 +3099,12 @@ pub fn render_panel_elements(
                 let bg = if is_active {
                     [accent[0], accent[1], accent[2], 255]
                 } else if occupied_workspaces[ws - 1] {
-                    [48, 50, 68, 235]
+                    tb_hover
                 } else {
-                    [32, 34, 48, 200]
+                    tb_fill
                 };
-                let fg = if is_active {
-                    contrast_fg(accent)
-                } else {
-                    [225, 228, 242, 245]
-                };
-                canvas.fill_rounded_rect_aa(cursor_x, 5, ws_w, bar_h - 10, 5, bg);
+                let fg = if is_active { contrast_fg(accent) } else { tb_fg };
+                canvas.fill_rounded_rect_aa(cursor_x, 5, ws_w, bar_h - 10, crate::ui::radius::CONTROL - 2, bg);
                 canvas.draw_text_px(cursor_x + 7, 9, &ws.to_string(), 12.5, fg);
                 state
                     .panel
@@ -3095,8 +3128,8 @@ pub fn render_panel_elements(
             (output_geo.loc.x + clock_x, output_geo.loc.y + bar_y_local + 4).into(),
             (clock_w, bar_h - 8).into(),
         );
-        canvas.fill_rounded_rect_aa(clock_x, 4, clock_w, bar_h - 8, 6, [38, 40, 56, 235]);
-        canvas.draw_text_px(clock_x + 8, 9, &clock_str, 12.5, [240, 242, 252, 255]);
+        canvas.fill_rounded_rect_aa(clock_x, 4, clock_w, bar_h - 8, crate::ui::radius::CONTROL, tb_fill);
+        canvas.draw_text_px(clock_x + 8, 9, &clock_str, 12.5, tb_fg);
         state
             .panel
             .hit_regions
@@ -3120,15 +3153,11 @@ pub fn render_panel_elements(
                         .taskbar_button_rects
                         .insert(id.clone(), win_global);
                 }
-                let bg = if *is_focused {
-                    [58, 62, 84, 245]
-                } else {
-                    [36, 38, 52, 225]
-                };
-                canvas.fill_rounded_rect_aa(bx, 4, btn_w, bar_h - 8, 6, bg);
+                let bg = if *is_focused { tb_hover } else { tb_fill };
+                canvas.fill_rounded_rect_aa(bx, 4, btn_w, bar_h - 8, crate::ui::radius::CONTROL, bg);
                 let max_chars = ((btn_w - 16) / 8).max(2) as usize;
                 let short: String = title.chars().take(max_chars).collect();
-                canvas.draw_text_px(bx + 8, 9, &short, 12.5, [238, 240, 252, 255]);
+                canvas.draw_text_px(bx + 8, 9, &short, 12.5, tb_fg);
                 if let Some(id) = win_id {
                     state
                         .panel
@@ -3218,7 +3247,7 @@ pub fn render_panel_elements(
         let menu_y = base_y - slide_px;
 
         let mut menu_canvas = Canvas::new(menu_w, menu_h);
-        menu_canvas.fill_frosted_backdrop_panel(0, 0, menu_w, menu_h, 18);
+        menu_canvas.fill_frosted_backdrop_panel(0, 0, menu_w, menu_h, crate::ui::radius::PANEL);
 
         // Header + Centered Search Bar
         menu_canvas.draw_text_px(20, 14, "Applications", 16.0, fg_prim);
@@ -3283,9 +3312,9 @@ pub fn render_panel_elements(
             let cell_bg = if hovered {
                 [accent[0], accent[1], accent[2], 56]
             } else {
-                [255, 255, 255, 12]
+                crate::ui::card_fill(pal)
             };
-            menu_canvas.fill_rounded_rect_aa(cx, cy, cell_w, cell_h, 12, cell_bg);
+            menu_canvas.fill_rounded_rect_aa(cx, cy, cell_w, cell_h, crate::ui::radius::CARD, cell_bg);
             if hovered {
                 menu_canvas.stroke_rounded_rect_aa(
                     cx,
@@ -3382,7 +3411,7 @@ pub fn render_panel_elements(
             ("Lock", ClickTarget::PowerLock, pill_bg),
             ("Sleep", ClickTarget::PowerSuspend, pill_bg),
             ("Restart", ClickTarget::PowerReboot, pill_bg),
-            ("Shut Down", ClickTarget::PowerShutdown, [215, 68, 86, 175]),
+            ("Shut Down", ClickTarget::PowerShutdown, crate::ui::with_alpha(crate::ui::danger(pal), 190)),
             ("Log Out", ClickTarget::PowerExit, pill_bg),
         ];
         let btn_w = 114i32;
@@ -3399,17 +3428,17 @@ pub fn render_panel_elements(
             let hovered = rect_contains(p_global, pointer_x, pointer_y);
             let bg = if hovered {
                 if matches!(ptarget, ClickTarget::PowerShutdown) {
-                    [235, 82, 102, 225]
+                    crate::ui::danger(pal)
                 } else {
-                    [accent[0], accent[1], accent[2], 74]
+                    crate::ui::control_hover(pal)
                 }
             } else {
                 pbg
             };
-            menu_canvas.fill_rounded_rect_aa(px, fy, btn_w, 34, 9, bg);
+            menu_canvas.fill_rounded_rect_aa(px, fy, btn_w, 34, crate::ui::radius::CONTROL, bg);
             let tw = menu_canvas.measure_text_px(plabel, 12.0);
             let p_fg = if matches!(ptarget, ClickTarget::PowerShutdown) {
-                [255, 255, 255, 255]
+                crate::ui::on_color(crate::ui::danger(pal))
             } else {
                 fg_prim
             };
@@ -3446,7 +3475,7 @@ pub fn render_panel_elements(
                     scale,
                     "launcher",
                     bd_rect,
-                    18.0,
+                    crate::ui::radius::PANEL as f32,
                     bd_alpha,
                 ) {
                     elements.insert(1, sh);
@@ -3483,7 +3512,7 @@ pub fn render_panel_elements(
                     scale,
                     "launcher",
                     Rectangle::new((menu_x, menu_y).into(), (menu_w, menu_h).into()),
-                    18.0,
+                    crate::ui::radius::PANEL as f32,
                     1.0,
                 ) {
                     elements.insert(1, sh);
@@ -3599,26 +3628,18 @@ pub fn render_titlebar_element(
 
     let pal = active_m3_palette();
     let mut canvas = Canvas::new(tb_w, tb_h);
-    let bg = if pal.light_mode {
-        if is_focused {
-            [238, 242, 250, 248]
-        } else {
-            [226, 232, 242, 236]
-        }
-    } else if is_focused {
-        [30, 32, 44, 240]
-    } else {
-        [22, 24, 34, 224]
-    };
-    if is_maximized {
-        // Sharp 0px corners when maximized
+    // Titlebar = the palette surface (focused) or the slightly receded container (unfocused).
+    let base = if is_focused { pal.surface } else { pal.surface_container };
+    let bg = [base[0], base[1], base[2], if is_focused { 246 } else { 232 }];
+    let radius = active_window_radius();
+    if is_maximized || radius == 0 {
         canvas.fill_rect(0, 0, tb_w, tb_h, bg);
     } else {
-        // SDF anti-aliased rounded top corners (18px radius), matching 18px 4-corner offscreen window clip
-        canvas.fill_rounded_rect_aa(0, 0, tb_w, tb_h + 18, 18, bg);
-        if tb_w > 36 {
+        // Rounded top corners with the same radius as the window clip below.
+        canvas.fill_rounded_rect_aa(0, 0, tb_w, tb_h + radius, radius, bg);
+        if tb_w > radius * 2 {
             let top_hi = if pal.light_mode { 140 } else { 36 };
-            canvas.fill_rect_blend(18, 1, tb_w - 36, 1, [255, 255, 255, top_hi]);
+            canvas.fill_rect_blend(radius, 1, tb_w - radius * 2, 1, [255, 255, 255, top_hi]);
         }
     }
     // Subtle 1px separator line at bottom of titlebar
@@ -3632,17 +3653,15 @@ pub fn render_titlebar_element(
     // Top-left macOS Traffic Light buttons: Close (#ff5f57), Minimize (#febc2e), Maximize (#28c840)
     let cy = tb_h as f32 * 0.5;
     let lights = [
-        (16.0f32, [255, 95, 87, 255], "x"),
+        (16.0f32, CLOSE_BUTTON_RED, "x"),
         (36.0f32, [254, 188, 46, 255], "-"),
         (56.0f32, [40, 200, 64, 255], "+"),
     ];
         for (cx, active_col, sym) in lights {
         let col = if is_focused || lights_hovered {
             active_col
-        } else if pal.light_mode {
-            [184, 190, 206, 225]
         } else {
-            [72, 74, 88, 220]
+            crate::ui::control_hover(pal)
         };
         canvas.fill_circle_aa(cx, cy, 6.0, col);
         if lights_hovered {

@@ -1706,26 +1706,28 @@ pub fn render_top_overlays(
         } else {
             "Enter your password or PIN and press Enter"
         };
+        // The lock screen is always a dark scene over the wallpaper, so dark-theme tokens apply.
+        let lock_pal = crate::panel::MaterialPalette { light_mode: false, ..pal };
         let prompt_col = if state.overlays.lock_error {
-            [248, 118, 130, 255]
+            crate::ui::danger(lock_pal)
         } else {
             [176, 184, 210, 240]
         };
         let pw = canvas.measure_text_px(prompt, 12.5);
         canvas.draw_text_px(cx + (card_w - pw) / 2, cy + 56, prompt, 12.5, prompt_col);
 
-        canvas.fill_rounded_rect_aa(cx + 42, cy + 96, card_w - 84, 38, 10, [14, 16, 26, 245]);
+        canvas.fill_rounded_rect_aa(cx + 42, cy + 96, card_w - 84, 38, crate::ui::radius::CONTROL, [14, 16, 26, 245]);
         let border_col = if state.overlays.lock_error {
-            [240, 88, 102, 235]
+            crate::ui::danger(lock_pal)
         } else {
-            [accent[0], accent[1], accent[2], 190]
+            [accent[0], accent[1], accent[2], 220]
         };
-        canvas.stroke_rect(cx + 42, cy + 96, card_w - 84, 38, border_col);
+        canvas.stroke_rounded_rect_aa(cx + 42, cy + 96, card_w - 84, 38, crate::ui::radius::CONTROL, border_col);
 
         if let Some(msg) = &state.overlays.lock_message {
             let msg = fit_text(&canvas, msg, 11.5, card_w - 40, false);
             let mw = canvas.measure_text_px(&msg, 11.5);
-            canvas.draw_text_px(cx + (card_w - mw) / 2, cy + 150, &msg, 11.5, [248, 160, 168, 240]);
+            canvas.draw_text_px(cx + (card_w - mw) / 2, cy + 150, &msg, 11.5, crate::ui::danger(lock_pal));
         }
 
         if state.overlays.lock_input.is_empty() {
@@ -1751,12 +1753,13 @@ pub fn render_top_overlays(
     // 1b. Live Snap Preview Overlay when dragging window near screen edges/corners
     if let Some(snap_rect) = state.overlays.snap_preview {
         let lx = snap_rect.loc.x - output_geo.loc.x;
-        let ly = snap_rect.loc.y - output_geo.loc.y - crate::state::TITLEBAR_HEIGHT;
+        // `detect_snap_zone` already returns the outer frame (titlebar included).
+        let ly = snap_rect.loc.y - output_geo.loc.y;
         let lw = snap_rect.size.w.max(60);
-        let lh = (snap_rect.size.h + crate::state::TITLEBAR_HEIGHT).max(60);
+        let lh = snap_rect.size.h.max(60);
         let mut canvas = Canvas::new(lw, lh);
-        canvas.fill_rounded_rect_aa(0, 0, lw, lh, 12, [accent[0], accent[1], accent[2], 52]);
-        canvas.stroke_rect(1, 1, lw - 2, lh - 2, [accent[0], accent[1], accent[2], 220]);
+        canvas.fill_rounded_rect_aa(0, 0, lw, lh, crate::ui::radius::CARD, [accent[0], accent[1], accent[2], 52]);
+        canvas.stroke_rounded_rect_aa(0, 0, lw, lh, crate::ui::radius::CARD, [accent[0], accent[1], accent[2], 220]);
         if let Some(elem) = upload_canvas(&canvas, (lx, ly), renderer, scale) {
             elements.push(elem);
         }
@@ -1826,7 +1829,7 @@ pub fn render_top_overlays(
                 } else {
                     [24, 26, 38, 232]
                 };
-                canvas.fill_glass_panel(cx, cy, card_w, card_h, 14);
+                canvas.fill_glass_panel(cx, cy, card_w, card_h, crate::ui::radius::CARD);
                 canvas.fill_rounded_rect_aa(cx + 2, cy + 2, card_w - 4, card_h - 4, 12, card_bg);
                 if is_focused || hovered {
                     canvas.stroke_rounded_rect_aa(cx, cy, card_w, card_h, 14, [accent[0], accent[1], accent[2], 210]);
@@ -1846,7 +1849,7 @@ pub fn render_top_overlays(
 
                 let close_hovered = rect_contains(close_rect, ptr_x, ptr_y);
                 let cbg = if close_hovered {
-                    [230, 74, 92, 235]
+                    crate::panel::CLOSE_BUTTON_RED
                 } else {
                     [255, 255, 255, 22]
                 };
@@ -1895,7 +1898,7 @@ pub fn render_top_overlays(
         let ptr_y = state.pointer_location.y.round() as i32;
 
         let mut canvas = Canvas::new(pw, ph);
-        canvas.fill_frosted_backdrop_panel(0, 0, pw, ph, 18);
+        canvas.fill_frosted_backdrop_panel(0, 0, pw, ph, crate::ui::radius::PANEL);
         canvas.draw_text_px(18, 14, "Properties", 15.0, fg_prim);
 
         let close_rect = Rectangle::new(
@@ -1937,7 +1940,7 @@ pub fn render_top_overlays(
                 scale,
                 "properties",
                 Rectangle::new((px, py).into(), (pw, ph).into()),
-                18.0,
+                crate::ui::radius::PANEL as f32,
                 1.0,
             ) {
                 elements.push(sh);
@@ -1969,7 +1972,7 @@ pub fn render_top_overlays(
             let sx = (output_geo.size.w - sw) / 2;
             let sy = (output_geo.size.h - sh) / 2;
             let mut canvas = Canvas::new(sw, sh);
-            canvas.fill_frosted_backdrop_panel(0, 0, sw, sh, 14);
+            canvas.fill_frosted_backdrop_panel(0, 0, sw, sh, crate::ui::radius::PANEL);
             canvas.draw_text_px(
                 16,
                 14,
@@ -2015,7 +2018,7 @@ pub fn render_top_overlays(
                     scale,
                     "alttab",
                     Rectangle::new((sx, sy).into(), (sw, sh).into()),
-                    14.0,
+                    crate::ui::radius::PANEL as f32,
                     1.0,
                 ) {
                     elements.push(sh);
@@ -2042,7 +2045,7 @@ pub fn render_top_overlays(
         let ptr_y = state.pointer_location.y.round() as i32;
 
         let mut canvas = Canvas::new(cw, ch);
-        canvas.fill_frosted_backdrop_panel(0, 0, cw, ch, 18);
+        canvas.fill_frosted_backdrop_panel(0, 0, cw, ch, crate::ui::radius::PANEL);
         canvas.draw_text_px(
             16,
             14,
@@ -2056,7 +2059,7 @@ pub fn render_top_overlays(
             (68, 22).into(),
         );
         let clear_bg = if rect_contains(clear_rect, ptr_x, ptr_y) {
-            [225, 76, 92, 185]
+            crate::ui::with_alpha(crate::ui::danger(pal), 185)
         } else {
             pill_bg
         };
@@ -2109,7 +2112,7 @@ pub fn render_top_overlays(
 
                 let del_hovered = rect_contains(del_rect, ptr_x, ptr_y);
                 let dbg = if del_hovered {
-                    [225, 76, 92, 220]
+                    crate::ui::with_alpha(crate::ui::danger(pal), 220)
                 } else {
                     pill_bg
                 };
@@ -2136,7 +2139,7 @@ pub fn render_top_overlays(
                 scale,
                 "clipboard",
                 Rectangle::new((cx, cy).into(), (cw, ch).into()),
-                18.0,
+                crate::ui::radius::PANEL as f32,
                 1.0,
             ) {
                 elements.push(sh);
@@ -2157,7 +2160,7 @@ pub fn render_top_overlays(
             let ptr_y = state.pointer_location.y.round() as i32;
 
             let mut canvas = Canvas::new(sw, sh_h);
-            canvas.fill_frosted_backdrop_panel(0, 0, sw, sh_h, 16);
+            canvas.fill_frosted_backdrop_panel(0, 0, sw, sh_h, crate::ui::radius::PANEL);
             let hdr = format!(
                 "Top Processes (CPU {}% · RAM {}%)",
                 state.panel.cpu_usage_pct, state.panel.ram_usage_pct
@@ -2187,9 +2190,9 @@ pub fn render_top_overlays(
                         (40, 22).into(),
                     );
                     let kbg = if rect_contains(kill_r, ptr_x, ptr_y) {
-                        [225, 76, 92, 220]
+                        crate::ui::with_alpha(crate::ui::danger(pal), 220)
                     } else {
-                        [225, 76, 92, 135]
+                        crate::ui::with_alpha(crate::ui::danger(pal), 135)
                     };
                     canvas.fill_rounded_rect_aa(sw - 58, ry + 3, 40, 22, 6, kbg);
                     canvas.draw_text_px(sw - 49, ry + 7, "Kill", 11.0, [255, 255, 255, 255]);
@@ -2238,7 +2241,7 @@ pub fn render_top_overlays(
             let ptr_y = state.pointer_location.y.round() as i32;
 
             let mut canvas = Canvas::new(cal_w, cal_h);
-            canvas.fill_frosted_backdrop_panel(0, 0, cal_w, cal_h, 18);
+            canvas.fill_frosted_backdrop_panel(0, 0, cal_w, cal_h, crate::ui::radius::PANEL);
 
             let (date_header, start_mon_0, days_in_month, today_opt) =
                 calendar_grid_info(state.overlays.cal_month_offset);
@@ -2316,7 +2319,7 @@ pub fn render_top_overlays(
                 (cal_x, cal_y),
                 anchor_x,
                 anchor_y,
-                18.0,
+                crate::ui::radius::PANEL as f32,
             ))
         } else {
             None
@@ -2336,134 +2339,88 @@ pub fn render_top_overlays(
     // 6. Notification Center Drawer
     {
         let popover_frame = if state.overlays.notif_drawer_open {
-            let nw = 356;
-            // Icon column (22px + gap) on the left, close button on the right.
-            let max_body_w = nw - 48 - 30 - 18;
+            use crate::ui::{space, text};
+            let nw = 360;
+            let card_w = nw - space::S * 2;
+            let header_h = 48;
             let probe = Canvas::new(1, 1);
-            let mut prepared_cards: Vec<(Notification, Vec<String>, i32)> = Vec::new();
-            let mut cards_total_h = 0i32;
-            for note in state.overlays.history.iter().take(4) {
-                let mut lines: Vec<String> = Vec::new();
-                let mut cur_line = String::new();
-                for word in note.body.split_whitespace() {
-                    let cand = if cur_line.is_empty() {
-                        word.to_string()
-                    } else {
-                        format!("{} {}", cur_line, word)
-                    };
-                    if probe.measure_text_px(&cand, 11.5) <= max_body_w {
-                        cur_line = cand;
-                    } else {
-                        if !cur_line.is_empty() {
-                            lines.push(cur_line);
-                        }
-                        cur_line = word.to_string();
-                    }
-                }
-                if !cur_line.is_empty() {
-                    lines.push(cur_line);
-                }
-                if lines.is_empty() {
-                    lines.push(String::new());
-                }
-                lines.truncate(4);
-                let buttons_h = if note.button_actions().next().is_some() { 32 } else { 0 };
-                let card_h = 34 + (lines.len() as i32) * 16 + buttons_h;
-                cards_total_h += card_h + 8;
-                prepared_cards.push((note.clone(), lines, card_h));
-            }
-            let nh = if prepared_cards.is_empty() {
-                148
+            let prepared: Vec<(Notification, NoteLayout)> = state
+                .overlays
+                .history
+                .iter()
+                .take(4)
+                .map(|n| (n.clone(), layout_note(&probe, n, card_w, 3, NOTE_CLOSE_W)))
+                .collect();
+            let cards_h: i32 = prepared.iter().map(|(_, l)| l.h + space::XS).sum();
+            let nh = if prepared.is_empty() {
+                header_h + 56
             } else {
-                (58 + cards_total_h).clamp(160, 440)
+                (header_h + cards_h - space::XS + space::S).clamp(140, 460)
             };
-            let nx = (output_geo.size.w - nw - 12).max(8);
+            let nx = (output_geo.size.w - nw - space::S).max(8);
             let ny = if state.panel.dock_mode || state.panel.panel_top {
-                state.panel.topbar_h() + 8
+                state.panel.topbar_h() + space::XS
             } else {
-                (output_geo.size.h - 36 - nh - 8).max(8)
+                (output_geo.size.h - 36 - nh - space::XS).max(8)
             };
             let ptr_x = state.pointer_location.x.round() as i32;
             let ptr_y = state.pointer_location.y.round() as i32;
+            let origin = (output_geo.loc.x + nx, output_geo.loc.y + ny);
 
             let mut canvas = Canvas::new(nw, nh);
-            canvas.fill_frosted_backdrop_panel(0, 0, nw, nh, 18);
-            canvas.draw_text_px(
-                16,
-                14,
-                "Notification Center",
-                14.5,
-                fg_prim,
-            );
+            canvas.fill_frosted_backdrop_panel(0, 0, nw, nh, crate::ui::radius::PANEL);
+            canvas.draw_text_bold_px(space::M, crate::ui::text_y(0, header_h, text::HEADER), "Notifications", text::HEADER, fg_prim);
 
-            let clear_rect = Rectangle::new(
-                (output_geo.loc.x + nx + nw - 90, output_geo.loc.y + ny + 11).into(),
-                (76, 24).into(),
-            );
-            let clear_bg = if rect_contains(clear_rect, ptr_x, ptr_y) {
-                [accent[0], accent[1], accent[2], 78]
-            } else {
-                pill_bg
-            };
-            canvas.fill_rounded_rect_aa(nw - 90, 11, 76, 24, 8, clear_bg);
-            canvas.draw_text_px(nw - 79, 15, "Clear All", 12.0, fg_prim);
-            state
-                .overlays
-                .hit_regions
-                .push((clear_rect, OverlayClick::ClearNotifications));
+            if !prepared.is_empty() {
+                // "Clear" as a quiet text button on the title's center line.
+                let lbl = "Clear All";
+                let bw = canvas.measure_text_px(lbl, text::CAPTION) + space::S * 2;
+                let bh = crate::ui::size::CONTROL;
+                let (bx, by) = (nw - space::S - bw, (header_h - bh) / 2);
+                let clear_rect = Rectangle::new((origin.0 + bx, origin.1 + by).into(), (bw, bh).into());
+                let hovered = rect_contains(clear_rect, ptr_x, ptr_y);
+                canvas.fill_rounded_rect_aa(bx, by, bw, bh, crate::ui::radius::CONTROL, if hovered { crate::ui::control_hover(pal) } else { crate::ui::control_fill(pal) });
+                canvas.draw_text_px(bx + space::S, crate::ui::text_y(by, bh, text::CAPTION), lbl, text::CAPTION, fg_prim);
+                state.overlays.hit_regions.push((clear_rect, OverlayClick::ClearNotifications));
+            }
 
-            if prepared_cards.is_empty() {
-                canvas.draw_text_px(16, 62, "No recent notifications.", 12.5, fg_sec);
+            if prepared.is_empty() {
+                let msg = "No notifications";
+                let mw = canvas.measure_text_px(msg, text::LABEL);
+                canvas.draw_text_px((nw - mw) / 2, header_h + 14, msg, text::LABEL, fg_sec);
             } else {
-                let mut iy = 48;
-                for (note, lines, card_h) in prepared_cards {
-                    if iy + card_h > nh - 8 {
+                let mut iy = header_h;
+                for (note, layout) in prepared {
+                    if iy + layout.h > nh - space::S {
                         break;
                     }
-                    canvas.fill_rounded_rect_aa(12, iy, nw - 24, card_h, 12, pill_bg);
-                    let bar = if note.urgency == notifications::urgency::CRITICAL {
-                        [240, 88, 102, 245]
-                    } else {
-                        [accent[0], accent[1], accent[2], 235]
-                    };
-                    canvas.fill_rounded_rect_aa(14, iy + 8, 3, card_h - 16, 2, bar);
-                    let text_x = if draw_notification_icon(&mut canvas, 24, iy + 9, 22, &note) { 54 } else { 24 };
-                    let title = if note.title.is_empty() { &note.app_name } else { &note.title };
-                    let st = fit_text(&canvas, title, 12.5, nw - text_x - 44, true);
-                    canvas.draw_text_bold_px(text_x, iy + 8, &st, 12.5, fg_prim);
-                    for (li, line) in lines.iter().enumerate() {
-                        canvas.draw_text_px(text_x, iy + 27 + li as i32 * 16, line, 11.5, fg_sec);
-                    }
+                    draw_note_card(&mut canvas, space::S, iy, card_w, &note, &layout, pal, true);
 
-                    let origin = (output_geo.loc.x + nx, output_geo.loc.y + ny);
-                    // Close (×) in the card's top-right corner.
-                    let (cx_btn, cy_btn) = (nw - 40, iy + 6);
-                    let close_rect = Rectangle::new(
-                        (origin.0 + cx_btn, origin.1 + cy_btn).into(),
-                        (22, 22).into(),
-                    );
+                    // Close (×) aligned with the title line.
+                    let (cx_btn, cy_btn) = (space::S + card_w - space::XS - 20, iy + space::S - 2);
+                    let close_rect = Rectangle::new((origin.0 + cx_btn, origin.1 + cy_btn).into(), (20, 20).into());
                     if rect_contains(close_rect, ptr_x, ptr_y) {
-                        canvas.fill_rounded_rect_aa(cx_btn, cy_btn, 22, 22, 7, pill_hov);
+                        canvas.fill_rounded_rect_aa(cx_btn, cy_btn, 20, 20, 10, pill_hov);
                     }
-                    canvas.draw_text_px(cx_btn + 7, cy_btn + 3, "×", 13.0, fg_sec);
-                    state
-                        .overlays
-                        .hit_regions
-                        .push((close_rect, OverlayClick::DismissNotification(note.id)));
+                    let (gx, gy) = ((cx_btn + 10) as f32, (cy_btn + 10) as f32);
+                    crate::icons::draw_thick_line(&mut canvas, gx - 3.5, gy - 3.5, gx + 3.5, gy + 3.5, 0.6, fg_sec);
+                    crate::icons::draw_thick_line(&mut canvas, gx + 3.5, gy - 3.5, gx - 3.5, gy + 3.5, 0.6, fg_sec);
+                    state.overlays.hit_regions.push((close_rect, OverlayClick::DismissNotification(note.id)));
 
-                    if note.button_actions().next().is_some() {
+                    if layout.has_buttons {
+                        let tx = space::S + layout.text_x;
                         draw_action_buttons(
                             &mut canvas,
                             &note,
-                            (text_x, iy + card_h - 30),
-                            nw - text_x - 24,
+                            (tx, iy + layout.h - space::S - crate::ui::size::CONTROL),
+                            card_w - layout.text_x - space::S,
                             origin,
                             &mut state.overlays.hit_regions,
-                            pill_hov,
+                            crate::ui::control_fill(pal),
                             fg_prim,
                         );
                     }
-                    iy += card_h + 8;
+                    iy += layout.h + space::XS;
                 }
             }
 
@@ -2475,7 +2432,7 @@ pub fn render_top_overlays(
                 (nx, ny),
                 anchor_x,
                 anchor_y,
-                18.0,
+                crate::ui::radius::PANEL as f32,
             ))
         } else {
             None
@@ -2512,23 +2469,24 @@ pub fn render_top_overlays(
                 0
             };
             let extra_h = if wifi_expanded || bt_expanded {
-                40 + list_rows * 32 + 10
+                36 + list_rows * 32 + space::S
             } else {
                 0
             };
 
-            const PAD: i32 = 12;
-            const GAP: i32 = 10;
-            const GRID_H: i32 = 148;
-            const SLIDER_H: i32 = 62;
-            const SETTINGS_ROW_H: i32 = 38;
+            use crate::ui::{radius, space, text};
+            const PAD: i32 = space::S;
+            const GAP: i32 = space::S;
+            const GRID_H: i32 = 144;
+            const SLIDER_H: i32 = 64;
+            const SETTINGS_ROW_H: i32 = 40;
             let cc_w = 360;
             let cc_h = PAD + GRID_H + GAP + extra_h + SLIDER_H + GAP + SLIDER_H + GAP + SETTINGS_ROW_H + PAD;
             let cc_x = (output_geo.size.w - cc_w - 12).max(8);
             let cc_y = if state.panel.dock_mode || state.panel.panel_top {
-                state.panel.topbar_h() + 8
+                state.panel.topbar_h() + space::XS
             } else {
-                (output_geo.size.h - 36 - cc_h - 8).max(8)
+                (output_geo.size.h - 36 - cc_h - space::XS).max(8)
             };
             let ptr_x = state.pointer_location.x.round() as i32;
             let ptr_y = state.pointer_location.y.round() as i32;
@@ -2542,7 +2500,7 @@ pub fn render_top_overlays(
             let on_accent = contrast_fg(accent);
 
             let mut canvas = Canvas::new(cc_w, cc_h);
-            canvas.fill_frosted_backdrop_panel(0, 0, cc_w, cc_h, 18);
+            canvas.fill_frosted_backdrop_panel(0, 0, cc_w, cc_h, radius::PANEL);
 
             let col_w = (cc_w - PAD * 2 - GAP) / 2;
             let left_x = PAD;
@@ -2550,7 +2508,7 @@ pub fn render_top_overlays(
             let grid_y = PAD;
 
             // ---- Connectivity module (left) ----
-            canvas.fill_rounded_rect_aa(left_x, grid_y, col_w, GRID_H, 14, pill_bg);
+            crate::ui::draw_card(&mut canvas, left_x, grid_y, col_w, GRID_H, radius::CARD);
             let wifi_on = !state.settings.wifi_status.to_lowercase().contains("off");
             let adshield_sub = if state.adshield.enabled {
                 format!("{} blocked", state.adshield.blocked_count)
@@ -2580,14 +2538,14 @@ pub fn render_top_overlays(
                     None,
                 ),
             ];
-            let row_h = (GRID_H - 12) / 3;
+            let row_h = (GRID_H - space::XS * 2) / 3;
             for (i, (lbl, sub, active, act, expand_opt)) in conn_rows.into_iter().enumerate() {
-                let ry = grid_y + 6 + i as i32 * row_h;
+                let ry = grid_y + space::XS + i as i32 * row_h;
                 let chev_w = if expand_opt.is_some() { 24 } else { 0 };
                 let main_w = col_w - 12 - chev_w;
                 let row_rect = to_global(left_x + 6, ry, main_w, row_h);
                 if rect_contains(row_rect, ptr_x, ptr_y) {
-                    canvas.fill_rounded_rect_aa(left_x + 6, ry + 2, main_w, row_h - 4, 9, pill_hov);
+                    canvas.fill_rounded_rect_aa(left_x + 6, ry + 2, main_w, row_h - 4, radius::CONTROL, pill_hov);
                 }
                 let icx = (left_x + 22) as f32;
                 let icy = (ry + row_h / 2) as f32;
@@ -2598,19 +2556,18 @@ pub fn render_top_overlays(
                     1 => crate::icons::draw_bluetooth_glyph(&mut canvas, icx, icy, 0.95, ifg),
                     _ => crate::icons::draw_shield_glyph(&mut canvas, icx, icy, active, 0.95, ifg),
                 }
-                let text_x = left_x + 42;
-                let text_w = main_w - 42;
-                canvas.draw_text_bold_px(text_x, ry + row_h / 2 - 15, &canvas.ellipsize_bold(lbl, 12.5, text_w), 12.5, fg_prim);
-                canvas.draw_text_px(text_x, ry + row_h / 2 + 1, &canvas.ellipsize(&sub, 10.5, text_w), 10.5, fg_sec);
+                let text_x = left_x + 22 + 13 + space::S - 2;
+                let text_w = main_w - (text_x - left_x);
+                let (ty1, ty2) = cc_two_line_y(ry + row_h / 2);
+                canvas.draw_text_bold_px(text_x, ty1, &canvas.ellipsize_bold(lbl, CC_TITLE, text_w), CC_TITLE, fg_prim);
+                canvas.draw_text_px(text_x, ty2, &canvas.ellipsize(&sub, CC_SUB, text_w), CC_SUB, fg_sec);
                 state.overlays.hit_regions.push((row_rect, act));
 
                 if let Some((is_exp, exp_act)) = expand_opt {
                     let ex = left_x + col_w - 6 - chev_w;
                     let exp_rect = to_global(ex, ry + (row_h - 26) / 2, chev_w, 26);
-                    if is_exp {
-                        canvas.fill_rounded_rect_aa(ex, ry + (row_h - 26) / 2, chev_w, 26, 7, [accent[0], accent[1], accent[2], 78]);
-                    } else if rect_contains(exp_rect, ptr_x, ptr_y) {
-                        canvas.fill_rounded_rect_aa(ex, ry + (row_h - 26) / 2, chev_w, 26, 7, pill_hov);
+                    if is_exp || rect_contains(exp_rect, ptr_x, ptr_y) {
+                        canvas.fill_rounded_rect_aa(ex, ry + (row_h - 26) / 2, chev_w, 26, radius::CONTROL, pill_hov);
                     }
                     let gx = (ex + chev_w / 2) as f32;
                     if is_exp {
@@ -2628,18 +2585,22 @@ pub fn render_top_overlays(
             let tile_h = (GRID_H - GAP) / 2;
             let dark = !state.panel.light_mode;
             let dm_rect = to_global(right_x, grid_y, col_w, tile_h);
-            let dm_bg = if rect_contains(dm_rect, ptr_x, ptr_y) { pill_hov } else { pill_bg };
-            canvas.fill_rounded_rect_aa(right_x, grid_y, col_w, tile_h, 14, dm_bg);
-            let dcx = (right_x + 26) as f32;
+            crate::ui::draw_card(&mut canvas, right_x, grid_y, col_w, tile_h, radius::CARD);
+            if rect_contains(dm_rect, ptr_x, ptr_y) {
+                canvas.fill_rounded_rect_aa(right_x, grid_y, col_w, tile_h, radius::CARD, pill_bg);
+            }
+            let dcx = (right_x + space::S + 13) as f32;
             let dcy = (grid_y + tile_h / 2) as f32;
-            canvas.fill_circle_aa(dcx, dcy, 15.0, if dark { accent_fill } else { pill_hov });
+            canvas.fill_circle_aa(dcx, dcy, 13.0, if dark { accent_fill } else { pill_hov });
             if dark {
                 crate::icons::draw_moon_glyph(&mut canvas, dcx, dcy, 0.95, on_accent);
             } else {
                 crate::icons::draw_sun_glyph(&mut canvas, dcx, dcy, 0.95, fg_prim);
             }
-            canvas.draw_text_bold_px(right_x + 50, grid_y + tile_h / 2 - 15, "Dark Mode", 12.5, fg_prim);
-            canvas.draw_text_px(right_x + 50, grid_y + tile_h / 2 + 1, if dark { "On" } else { "Off" }, 10.5, fg_sec);
+            let (ty1, ty2) = cc_two_line_y(grid_y + tile_h / 2);
+            let dm_tx = right_x + space::S + 26 + space::S - 2;
+            canvas.draw_text_bold_px(dm_tx, ty1, "Dark Mode", CC_TITLE, fg_prim);
+            canvas.draw_text_px(dm_tx, ty2, if dark { "On" } else { "Off" }, CC_SUB, fg_sec);
             state.overlays.hit_regions.push((dm_rect, OverlayClick::ControlToggleLightMode));
 
             let small_w = (col_w - GAP) / 2;
@@ -2667,10 +2628,12 @@ pub fn render_top_overlays(
             for (ti, (title, sub, active, act)) in small_tiles.into_iter().enumerate() {
                 let tx = right_x + ti as i32 * (small_w + GAP);
                 let t_rect = to_global(tx, small_y, small_w, tile_h);
-                let bg = if rect_contains(t_rect, ptr_x, ptr_y) { pill_hov } else { pill_bg };
-                canvas.fill_rounded_rect_aa(tx, small_y, small_w, tile_h, 14, bg);
+                crate::ui::draw_card(&mut canvas, tx, small_y, small_w, tile_h, radius::CARD);
+                if rect_contains(t_rect, ptr_x, ptr_y) {
+                    canvas.fill_rounded_rect_aa(tx, small_y, small_w, tile_h, radius::CARD, pill_bg);
+                }
                 let gcx = (tx + small_w / 2) as f32;
-                let gcy = (small_y + 20) as f32;
+                let gcy = (small_y + space::S + 10) as f32;
                 canvas.fill_circle_aa(gcx, gcy, 12.0, if active { accent_fill } else { pill_hov });
                 let gfg = if active { on_accent } else { fg_prim };
                 if ti == 0 {
@@ -2678,10 +2641,10 @@ pub fn render_top_overlays(
                 } else {
                     crate::icons::draw_sparkle_glyph(&mut canvas, gcx, gcy, 0.9, gfg);
                 }
-                let tw = canvas.measure_text_bold_px(title, 11.0);
-                canvas.draw_text_bold_px(tx + (small_w - tw) / 2, small_y + 37, title, 11.0, fg_prim);
-                let sw = canvas.measure_text_px(sub, 10.0);
-                canvas.draw_text_px(tx + (small_w - sw) / 2, small_y + 51, sub, 10.0, fg_sec);
+                let tw = canvas.measure_text_bold_px(title, CC_SUB + 0.5);
+                canvas.draw_text_bold_px(tx + (small_w - tw) / 2, small_y + 37, title, CC_SUB + 0.5, fg_prim);
+                let sw = canvas.measure_text_px(sub, CC_SUB - 0.5);
+                canvas.draw_text_px(tx + (small_w - sw) / 2, small_y + 51, sub, CC_SUB - 0.5, fg_sec);
                 state.overlays.hit_regions.push((t_rect, act));
             }
 
@@ -2691,14 +2654,14 @@ pub fn render_top_overlays(
                 let sub_y = y;
                 let sub_h = extra_h - GAP;
                 let list_w = cc_w - PAD * 2;
-                canvas.fill_rounded_rect_aa(PAD, sub_y, list_w, sub_h, 14, pill_bg);
+                crate::ui::draw_card(&mut canvas, PAD, sub_y, list_w, sub_h, radius::CARD);
                 let header_txt = if wifi_expanded {
                     &state.settings.wifi_status
                 } else {
                     &state.settings.bt_status
                 };
                 let short_hdr = canvas.ellipsize(header_txt, 11.5, list_w - 24);
-                canvas.draw_text_px(PAD + 12, sub_y + 9, &short_hdr, 11.5, [accent[0], accent[1], accent[2], 245]);
+                canvas.draw_text_bold_px(PAD + space::S, sub_y + space::S - 2, &short_hdr, text::CAPTION, fg_sec);
 
                 let rows: Vec<(String, String, bool, OverlayClick)> = if wifi_expanded {
                     state
@@ -2733,14 +2696,14 @@ pub fn render_top_overlays(
                     let iy = sub_y + 30 + idx as i32 * 32;
                     let item_rect = to_global(PAD + 6, iy, list_w - 12, 28);
                     let row_bg = if on {
-                        Some([accent[0], accent[1], accent[2], 54])
+                        Some(crate::ui::accent_soft(pal))
                     } else if rect_contains(item_rect, ptr_x, ptr_y) {
                         Some(pill_hov)
                     } else {
                         None
                     };
                     if let Some(bg) = row_bg {
-                        canvas.fill_rounded_rect_aa(PAD + 6, iy, list_w - 12, 28, 8, bg);
+                        canvas.fill_rounded_rect_aa(PAD + 6, iy, list_w - 12, 28, radius::CONTROL, bg);
                     }
                     let sw = canvas.measure_text_px(&status, 11.0);
                     let name = canvas.ellipsize(&name, 12.0, list_w - 40 - sw);
@@ -2753,24 +2716,26 @@ pub fn render_top_overlays(
 
             // ---- Full-width sliders: Display (brightness) and Sound (volume) ----
             let slider_card = |canvas: &mut Canvas, y: i32, title: &str, value: &str| {
-                canvas.fill_rounded_rect_aa(PAD, y, cc_w - PAD * 2, SLIDER_H, 14, pill_bg);
-                canvas.draw_text_bold_px(PAD + 14, y + 10, title, 12.5, fg_prim);
-                let vw = canvas.measure_text_px(value, 11.0);
-                canvas.draw_text_px(cc_w - PAD - 14 - vw, y + 11, value, 11.0, fg_sec);
+                crate::ui::draw_card(canvas, PAD, y, cc_w - PAD * 2, SLIDER_H, radius::CARD);
+                canvas.draw_text_bold_px(PAD + space::S, y + space::S, title, CC_TITLE, fg_prim);
+                let vw = canvas.measure_text_px(value, CC_SUB);
+                // Value on the title's baseline.
+                canvas.draw_text_px(cc_w - PAD - space::S - vw, y + space::S + ((CC_TITLE - CC_SUB) * 0.85).round() as i32, value, CC_SUB, fg_sec);
             };
             // Track geometry shared by both sliders: thick macOS track with the glyph inside its left end.
-            let track_x = PAD + 14;
-            let track_w = cc_w - PAD * 2 - 28;
+            // Thick track with the glyph inside its left end; filled part uses the accent.
+            let track_x = PAD + space::S;
+            let track_w = cc_w - PAD * 2 - space::S * 2;
             let track_h = 22;
             let draw_track = |canvas: &mut Canvas, ty: i32, frac: f32| {
                 canvas.fill_rounded_rect_aa(track_x, ty, track_w, track_h, track_h / 2, pill_hov);
                 let fill_w = ((track_w as f32 * frac.clamp(0.0, 1.0)).round() as i32).max(track_h);
-                canvas.fill_rounded_rect_aa(track_x, ty, fill_w, track_h, track_h / 2, [248, 250, 255, 235]);
+                canvas.fill_rounded_rect_aa(track_x, ty, fill_w, track_h, track_h / 2, accent_fill);
             };
-            let glyph_on_track = [70, 74, 92, 255];
+            let glyph_on_track = on_accent;
 
             slider_card(&mut canvas, y, "Display", &format!("{}%", state.panel.brightness_percent));
-            let b_ty = y + 30;
+            let b_ty = y + SLIDER_H - space::S - track_h;
             draw_track(&mut canvas, b_ty, state.panel.brightness_percent as f32 / 100.0);
             crate::icons::draw_sun_glyph(&mut canvas, (track_x + 12) as f32, (b_ty + track_h / 2) as f32, 0.72, glyph_on_track);
             state.overlays.cc_brightness_track = Some(to_global(track_x, b_ty - 6, track_w, track_h + 12));
@@ -2782,7 +2747,7 @@ pub fn render_top_overlays(
                 format!("{}%", state.panel.volume_percent)
             };
             slider_card(&mut canvas, y, "Sound", &vol_val);
-            let v_ty = y + 30;
+            let v_ty = y + SLIDER_H - space::S - track_h;
             let vol_frac = if state.panel.volume_muted { 0.0 } else { state.panel.volume_percent as f32 / 100.0 };
             draw_track(&mut canvas, v_ty, vol_frac);
             crate::icons::draw_speaker_glyph(
@@ -2798,11 +2763,13 @@ pub fn render_top_overlays(
 
             // ---- System Settings shortcut ----
             let set_rect = to_global(PAD, y, cc_w - PAD * 2, SETTINGS_ROW_H);
-            let set_bg = if rect_contains(set_rect, ptr_x, ptr_y) { pill_hov } else { pill_bg };
-            canvas.fill_rounded_rect_aa(PAD, y, cc_w - PAD * 2, SETTINGS_ROW_H, 12, set_bg);
-            crate::icons::draw_gear_glyph(&mut canvas, (PAD + 22) as f32, (y + SETTINGS_ROW_H / 2) as f32, 0.9, fg_prim);
-            canvas.draw_text_px(PAD + 42, y + SETTINGS_ROW_H / 2 - 7, "System Settings…", 12.5, fg_prim);
-            let chx = (cc_w - PAD - 18) as f32;
+            crate::ui::draw_card(&mut canvas, PAD, y, cc_w - PAD * 2, SETTINGS_ROW_H, radius::CARD);
+            if rect_contains(set_rect, ptr_x, ptr_y) {
+                canvas.fill_rounded_rect_aa(PAD, y, cc_w - PAD * 2, SETTINGS_ROW_H, radius::CARD, pill_bg);
+            }
+            crate::icons::draw_gear_glyph(&mut canvas, (PAD + space::S + 10) as f32, (y + SETTINGS_ROW_H / 2) as f32, 0.9, fg_prim);
+            canvas.draw_text_px(PAD + space::S + 20 + space::S - 2, crate::ui::text_y(y, SETTINGS_ROW_H, text::LABEL), "System Settings…", text::LABEL, fg_prim);
+            let chx = (cc_w - PAD - space::S - 4) as f32;
             let chy = (y + SETTINGS_ROW_H / 2) as f32;
             crate::icons::draw_thick_line(&mut canvas, chx - 2.0, chy - 4.0, chx + 2.0, chy, 0.9, fg_sec);
             crate::icons::draw_thick_line(&mut canvas, chx + 2.0, chy, chx - 2.0, chy + 4.0, 0.9, fg_sec);
@@ -2816,7 +2783,7 @@ pub fn render_top_overlays(
                 (cc_x, cc_y),
                 anchor_x,
                 anchor_y,
-                18.0,
+                crate::ui::radius::PANEL as f32,
             ))
         } else {
             None
@@ -2833,14 +2800,15 @@ pub fn render_top_overlays(
         ));
     }
 
-    // 7. Active Toast Notifications in Top-Right Corner
+    // 7. Active Toast Notifications in Top-Right Corner (same card layout as the drawer)
     {
-        let tw = 340;
-        let tx = (output_geo.size.w - tw - 14).max(8);
+        use crate::ui::space;
+        let tw = 360;
+        let tx = (output_geo.size.w - tw - space::S).max(8);
         let mut ty = if state.panel.dock_mode || state.panel.panel_top {
-            state.panel.topbar_h() + 12
+            state.panel.topbar_h() + space::S
         } else {
-            14
+            space::S
         };
         let visible: Vec<Notification> = state
             .overlays
@@ -2850,26 +2818,13 @@ pub fn render_top_overlays(
             .take(3)
             .map(|t| t.note.clone())
             .collect();
+        let probe = Canvas::new(1, 1);
         for note in visible {
-            let has_buttons = note.button_actions().next().is_some();
-            let th = if has_buttons { 100 } else { 68 };
-
+            let layout = layout_note(&probe, &note, tw, 2, 0);
+            let th = layout.h;
             let mut canvas = Canvas::new(tw, th);
-            canvas.fill_frosted_backdrop_panel(0, 0, tw, th, 12);
-            let bar = if note.urgency == notifications::urgency::CRITICAL {
-                [240, 88, 102, 245]
-            } else {
-                [accent[0], accent[1], accent[2], 235]
-            };
-            canvas.fill_rounded_rect_aa(6, 10, 3, th - 20, 2, bar);
-
-            let text_x = if draw_notification_icon(&mut canvas, 16, 14, 36, &note) { 62 } else { 16 };
-            let text_w = tw - text_x - 12;
-            let title = if note.title.is_empty() { &note.app_name } else { &note.title };
-            let st = fit_text(&canvas, title, 13.0, text_w, true);
-            let sb = fit_text(&canvas, &note.body, 11.5, text_w, false);
-            canvas.draw_text_bold_px(text_x, 13, &st, 13.0, fg_prim);
-            canvas.draw_text_px(text_x, 35, &sb, 11.5, fg_sec);
+            canvas.fill_frosted_backdrop_panel(0, 0, tw, th, crate::ui::radius::CARD);
+            draw_note_card(&mut canvas, 0, 0, tw, &note, &layout, pal, false);
 
             let origin = (output_geo.loc.x + tx, output_geo.loc.y + ty);
             // Body first: hit regions are matched last-pushed-first, so buttons win over the body.
@@ -2877,15 +2832,15 @@ pub fn render_top_overlays(
                 Rectangle::new(origin.into(), (tw, th).into()),
                 OverlayClick::ToastClick(note.id),
             ));
-            if has_buttons {
+            if layout.has_buttons {
                 draw_action_buttons(
                     &mut canvas,
                     &note,
-                    (text_x, 64),
-                    tw - text_x - 12,
+                    (layout.text_x, th - space::S - crate::ui::size::CONTROL),
+                    tw - layout.text_x - space::S,
                     origin,
                     &mut state.overlays.hit_regions,
-                    pill_bg,
+                    crate::ui::control_fill(pal),
                     fg_prim,
                 );
             }
@@ -2899,13 +2854,13 @@ pub fn render_top_overlays(
                     scale,
                     "toast",
                     Rectangle::new((tx, ty).into(), (tw, th).into()),
-                    12.0,
+                    crate::ui::radius::CARD as f32,
                     1.0,
                 ) {
                     elements.push(sh);
                 }
             }
-            ty += th + 8;
+            ty += th + space::XS;
         }
     }
 
@@ -2916,7 +2871,7 @@ pub fn render_top_overlays(
         let ox = (output_geo.size.w - ow) / 2;
         let oy = (output_geo.size.h - 140).max(state.panel.topbar_h() + 24);
         let mut canvas = Canvas::new(ow, oh);
-        canvas.fill_frosted_backdrop_panel(0, 0, ow, oh, 14);
+        canvas.fill_frosted_backdrop_panel(0, 0, ow, oh, crate::ui::radius::CARD);
         canvas.draw_text_px(16, 12, &osd.title, 12.5, fg_sec);
         let vw = canvas.measure_text_px(&osd.value, 13.0);
         canvas.draw_text_px(ow - 16 - vw, 12, &osd.value, 13.0, fg_prim);
@@ -2935,7 +2890,7 @@ pub fn render_top_overlays(
                 scale,
                 "osd",
                 Rectangle::new((ox, oy).into(), (ow, oh).into()),
-                14.0,
+                crate::ui::radius::CARD as f32,
                 1.0,
             ) {
                 elements.push(sh);
@@ -2980,8 +2935,9 @@ pub fn render_desktop_rubberband(
         return None;
     }
     let mut canvas = Canvas::new(rw, rh);
-    canvas.fill_rounded_rect_aa(0, 0, rw, rh, 8, [100, 160, 255, 52]);
-    canvas.stroke_rounded_rect_aa(0, 0, rw, rh, 8, [130, 188, 255, 210]);
+    let acc = crate::ui::accent_solid(crate::panel::active_m3_palette());
+    canvas.fill_rounded_rect_aa(0, 0, rw, rh, crate::ui::radius::CONTROL, crate::ui::with_alpha(acc, 48));
+    canvas.stroke_rounded_rect_aa(0, 0, rw, rh, crate::ui::radius::CONTROL, crate::ui::with_alpha(acc, 210));
     upload_canvas(&canvas, (rx, ry), renderer, scale)
 }
 
@@ -3027,8 +2983,9 @@ pub fn render_desktop_icons(
 
         let mut canvas = Canvas::new(iw, ih);
         if is_selected {
-            canvas.fill_rounded_rect_aa(2, 0, iw - 4, ih - 2, 12, [100, 160, 255, 62]);
-            canvas.stroke_rounded_rect_aa(2, 0, iw - 4, ih - 2, 12, [130, 185, 255, 195]);
+            let acc = crate::ui::accent_solid(crate::panel::active_m3_palette());
+            canvas.fill_rounded_rect_aa(2, 0, iw - 4, ih - 2, crate::ui::radius::CARD, crate::ui::with_alpha(acc, 56));
+            canvas.stroke_rounded_rect_aa(2, 0, iw - 4, ih - 2, crate::ui::radius::CARD, crate::ui::with_alpha(acc, 190));
         }
 
         if is_dragged {
@@ -3079,8 +3036,9 @@ pub fn render_desktop_icons(
             if is_selected {
                 let pill_w = (lw + 12).min(iw - 4);
                 let pill_x = ((iw - pill_w) / 2).max(2);
-                canvas.fill_rounded_rect_aa(pill_x, 58, pill_w, 19, 6, [52, 120, 246, 225]);
-                canvas.draw_text_px(((iw - lw) / 2).max(5), 60, &short, 11.5, [255, 255, 255, 255]);
+                let acc = crate::ui::accent_solid(crate::panel::active_m3_palette());
+                canvas.fill_rounded_rect_aa(pill_x, 58, pill_w, 19, 6, acc);
+                canvas.draw_text_px(((iw - lw) / 2).max(5), 60, &short, 11.5, crate::ui::on_color(acc));
             } else {
                 canvas.draw_text_shadowed(((iw - lw) / 2).max(5), 60, &short, 11.5, [246, 248, 255, 255]);
             }
@@ -3097,22 +3055,6 @@ pub fn render_desktop_icons(
 
         if let Some(elem) = upload_canvas(&canvas, (ix, iy), renderer, scale) {
             elements.push(elem);
-        }
-
-        // Frosted squircle glass tile behind the icon artwork. It samples the blurred *desktop
-        // backdrop* (wallpaper only), never the icon layer, and its uniform padded silhouette
-        // covers every transparent gap of the icon, so no blur ghosting can appear inside it.
-        let (tile_off, tile_size) = if is_dragged { ((10, -6), 70) } else { ((13, -3), 64) };
-        let tile_rect = Rectangle::new((ix + tile_off.0, iy + tile_off.1).into(), (tile_size, tile_size).into());
-        let (tint_alpha, edge_alpha) = if is_selected { (0.20, 0.42) } else { (0.10, 0.24) };
-        let tint = if is_selected { [120, 170, 255] } else { [255, 255, 255] };
-        if !state.panel.desktop_icon_glass {
-            continue;
-        }
-        if let Some(tile) =
-            crate::blur::desktop_tile_element(renderer, output, scale, tile_rect, tint, tint_alpha, edge_alpha, 1.0)
-        {
-            elements.push(tile);
         }
     }
 
@@ -3316,6 +3258,116 @@ fn draw_notification_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32, note: 
     }
 }
 
+/// Control Center type: tile title / secondary line.
+const CC_TITLE: f32 = 12.5;
+const CC_SUB: f32 = 11.0;
+
+/// Top y of a title + subtitle pair centered on `cy`.
+fn cc_two_line_y(cy: i32) -> (i32, i32) {
+    (cy - 15, cy + 2)
+}
+
+/// Icon column width of a notification card.
+const NOTE_ICON: i32 = 32;
+/// Space reserved on the right of the title for the drawer's close button.
+const NOTE_CLOSE_W: i32 = 26;
+const NOTE_LINE_H: i32 = 16;
+
+/// Pre-computed layout of a notification card (shared by toasts and the drawer).
+struct NoteLayout {
+    lines: Vec<String>,
+    /// Text column x, relative to the card.
+    text_x: i32,
+    title_w: i32,
+    has_buttons: bool,
+    h: i32,
+}
+
+fn layout_note(probe: &Canvas, note: &Notification, card_w: i32, max_lines: usize, reserve_right: i32) -> NoteLayout {
+    use crate::ui::{size, space, text};
+    let text_x = space::S + NOTE_ICON + space::S;
+    let text_w = card_w - text_x - space::S;
+    let lines = wrap_words(probe, &note.body, text::CAPTION, text_w, max_lines);
+    let has_buttons = note.button_actions().next().is_some();
+    let title_h = 18;
+    let body_h = lines.len() as i32 * NOTE_LINE_H;
+    let buttons_h = if has_buttons { space::S + size::CONTROL } else { 0 };
+    let content_h = (title_h + 2 + body_h + buttons_h).max(NOTE_ICON);
+    NoteLayout {
+        lines,
+        text_x,
+        title_w: text_w - reserve_right,
+        has_buttons,
+        h: space::S + content_h + space::S,
+    }
+}
+
+/// Draws a notification card: icon (or app initial), bold title, wrapped body.
+/// `in_list` draws the neutral card surface (the drawer); toasts already have their own panel.
+#[allow(clippy::too_many_arguments)]
+fn draw_note_card(
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    note: &Notification,
+    layout: &NoteLayout,
+    pal: crate::panel::MaterialPalette,
+    in_list: bool,
+) {
+    use crate::ui::{radius, space, text};
+    let critical = note.urgency == notifications::urgency::CRITICAL;
+    if in_list {
+        crate::ui::draw_card(canvas, x, y, w, layout.h, radius::CARD);
+    }
+    if critical {
+        canvas.stroke_rounded_rect_aa(x, y, w, layout.h, radius::CARD, crate::ui::with_alpha(crate::ui::danger(pal), 200));
+    }
+    let (ix, iy) = (x + space::S, y + space::S);
+    if !draw_notification_icon(canvas, ix, iy, NOTE_ICON, note) {
+        // Neutral monogram keeps the text column aligned for apps without an icon.
+        canvas.fill_rounded_rect_aa(ix, iy, NOTE_ICON, NOTE_ICON, radius::CONTROL, crate::ui::control_fill(pal));
+        let initial: String = note.app_name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "•".into());
+        let gw = canvas.measure_text_bold_px(&initial, text::LABEL);
+        canvas.draw_text_bold_px(ix + (NOTE_ICON - gw) / 2, crate::ui::text_y(iy, NOTE_ICON, text::LABEL), &initial, text::LABEL, pal.fg_secondary());
+    }
+    let tx = x + layout.text_x;
+    let title = if note.title.is_empty() { &note.app_name } else { &note.title };
+    let title = fit_text(canvas, title, text::LABEL, layout.title_w, true);
+    canvas.draw_text_bold_px(tx, iy, &title, text::LABEL, pal.fg_primary());
+    for (li, line) in layout.lines.iter().enumerate() {
+        canvas.draw_text_px(tx, iy + 20 + li as i32 * NOTE_LINE_H, line, text::CAPTION, pal.fg_secondary());
+    }
+}
+
+/// Word-wraps `text` into at most `max_lines` lines of `max_w` px; the last line is ellipsized.
+fn wrap_words(canvas: &Canvas, text: &str, px: f32, max_w: i32, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for (wi, word) in words.iter().enumerate() {
+        let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if canvas.measure_text_px(&cand, px) <= max_w || cur.is_empty() {
+            cur = cand;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+            if lines.len() + 1 == max_lines {
+                cur = words[wi..].join(" ");
+                break;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines.truncate(max_lines);
+    if let Some(last) = lines.last_mut() {
+        *last = fit_text(canvas, last, px, max_w, false);
+    }
+    lines
+}
+
 /// Truncates `text` with an ellipsis so it fits in `max_w` pixels.
 fn fit_text(canvas: &Canvas, text: &str, px: f32, max_w: i32, bold: bool) -> String {
     let measure = |t: &str| {
@@ -3354,19 +3406,20 @@ fn draw_action_buttons(
 ) {
     let (mut bx, by) = pos;
     let end = pos.0 + max_w;
-    let bh = 24;
+    use crate::ui::{radius, size, space, text};
+    let bh = size::CONTROL;
     for (key, label) in note.button_actions().take(3) {
-        let label = fit_text(canvas, label, 11.5, 120, false);
-        let bw = canvas.measure_text_px(&label, 11.5) + 20;
+        let label = fit_text(canvas, label, text::CAPTION, 120, false);
+        let bw = canvas.measure_text_px(&label, text::CAPTION) + space::S * 2;
         if bx + bw > end {
             break;
         }
-        canvas.fill_rounded_rect_aa(bx, by, bw, bh, 8, bg);
-        canvas.draw_text_px(bx + 10, by + 5, &label, 11.5, fg);
+        canvas.fill_rounded_rect_aa(bx, by, bw, bh, radius::CONTROL, bg);
+        canvas.draw_text_px(bx + space::S, crate::ui::text_y(by, bh, text::CAPTION), &label, text::CAPTION, fg);
         hit_regions.push((
             Rectangle::new((origin.0 + bx, origin.1 + by).into(), (bw, bh).into()),
             OverlayClick::NotificationAction(note.id, key.clone()),
         ));
-        bx += bw + 8;
+        bx += bw + space::XS;
     }
 }
