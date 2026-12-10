@@ -492,3 +492,159 @@ pub fn link_arrow(c: &mut Canvas, x: f32, y: f32, size: f32) {
         col,
     );
 }
+
+/// Line icons for context menu rows (uniform 1.4 px stroke, ~13 px box).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuGlyph {
+    None,
+    Open,
+    OpenWith,
+    NewWindow,
+    Terminal,
+    Info,
+    Pin,
+    Rename,
+    Copy,
+    Cut,
+    Paste,
+    Path,
+    Trash,
+    Delete,
+    Restore,
+    NewFolder,
+    NewFile,
+    Grid,
+    List,
+    Eye,
+    Refresh,
+    App,
+}
+
+pub fn menu_glyph(c: &mut Canvas, cx: f32, cy: f32, g: MenuGlyph, col: Rgba) {
+    let w = 1.4;
+    let rect = |c: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32| {
+        c.polyline(&[(cx + x0, cy + y0), (cx + x1, cy + y0), (cx + x1, cy + y1), (cx + x0, cy + y1), (cx + x0, cy + y0)], w, col);
+    };
+    match g {
+        MenuGlyph::None => {}
+        MenuGlyph::Open => {
+            rect(c, -6.0, -4.0, 4.0, 6.0);
+            c.line(cx - 1.0, cy + 1.0, cx + 6.0, cy - 6.0, w, col);
+            c.polyline(&[(cx + 2.0, cy - 6.0), (cx + 6.0, cy - 6.0), (cx + 6.0, cy - 2.0)], w, col);
+        }
+        MenuGlyph::OpenWith | MenuGlyph::Grid => {
+            for (dx, dy) in [(-3.3, -3.3), (3.3, -3.3), (-3.3, 3.3), (3.3, 3.3)] {
+                c.stroke_rrect(cx + dx - 2.4, cy + dy - 2.4, 4.8, 4.8, 1.2, w, col);
+            }
+        }
+        MenuGlyph::NewWindow => {
+            rect(c, -6.0, -5.0, 6.0, 5.0);
+            c.line(cx - 6.0, cy - 2.2, cx + 6.0, cy - 2.2, w, col);
+        }
+        MenuGlyph::Terminal => {
+            c.stroke_rrect(cx - 6.5, cy - 5.0, 13.0, 10.0, 2.0, w, col);
+            c.polyline(&[(cx - 4.0, cy - 2.0), (cx - 1.5, cy), (cx - 4.0, cy + 2.0)], w, col);
+            c.line(cx + 0.5, cy + 2.5, cx + 3.5, cy + 2.5, w, col);
+        }
+        MenuGlyph::Info => {
+            c.stroke_circle(cx, cy, 6.0, w, col);
+            c.line(cx, cy - 0.5, cx, cy + 3.5, w, col);
+            c.fill_circle(cx, cy - 3.0, 0.9, col);
+        }
+        MenuGlyph::Pin => {
+            c.polyline(&[(cx - 3.0, cy - 6.0), (cx + 3.0, cy - 6.0)], w, col);
+            c.polyline(&[(cx - 2.0, cy - 6.0), (cx - 2.0, cy - 1.0), (cx - 4.5, cy - 1.0), (cx + 4.5, cy - 1.0), (cx + 2.0, cy - 1.0), (cx + 2.0, cy - 6.0)], w, col);
+            c.line(cx, cy - 1.0, cx, cy + 6.5, w, col);
+        }
+        MenuGlyph::Rename => {
+            c.polyline(&[(cx - 5.5, cy + 5.5), (cx - 5.0, cy + 2.5), (cx + 3.0, cy - 5.5), (cx + 5.5, cy - 3.0), (cx - 2.5, cy + 5.0), (cx - 5.5, cy + 5.5)], w, col);
+        }
+        MenuGlyph::Copy => {
+            c.stroke_rrect(cx - 3.0, cy - 6.0, 8.5, 9.0, 1.5, w, col);
+            c.polyline(&[(cx - 5.5, cy - 3.0), (cx - 5.5, cy + 6.0), (cx + 2.5, cy + 6.0)], w, col);
+        }
+        MenuGlyph::Cut => {
+            c.stroke_circle(cx - 3.5, cy + 3.5, 2.3, w, col);
+            c.stroke_circle(cx + 3.5, cy + 3.5, 2.3, w, col);
+            c.line(cx - 2.0, cy + 1.5, cx + 4.0, cy - 6.0, w, col);
+            c.line(cx + 2.0, cy + 1.5, cx - 4.0, cy - 6.0, w, col);
+        }
+        MenuGlyph::Paste => {
+            c.stroke_rrect(cx - 5.0, cy - 4.5, 10.0, 10.5, 1.5, w, col);
+            c.stroke_rrect(cx - 2.0, cy - 6.5, 4.0, 3.0, 1.0, w, col);
+        }
+        MenuGlyph::Path => {
+            c.line(cx - 6.0, cy + 1.0, cx - 2.5, cy + 1.0, w, col);
+            c.line(cx - 1.0, cy + 5.0, cx + 3.0, cy - 5.0, w, col);
+            c.line(cx + 3.5, cy + 1.0, cx + 6.0, cy + 1.0, w, col);
+        }
+        MenuGlyph::Trash | MenuGlyph::Delete => {
+            c.line(cx - 6.0, cy - 4.0, cx + 6.0, cy - 4.0, w, col);
+            c.polyline(&[(cx - 2.0, cy - 4.0), (cx - 1.5, cy - 6.0), (cx + 1.5, cy - 6.0), (cx + 2.0, cy - 4.0)], w, col);
+            c.polyline(&[(cx - 4.5, cy - 4.0), (cx - 3.5, cy + 6.0), (cx + 3.5, cy + 6.0), (cx + 4.5, cy - 4.0)], w, col);
+            if g == MenuGlyph::Delete {
+                c.line(cx - 1.8, cy - 1.0, cx + 1.8, cy + 3.0, w, col);
+                c.line(cx + 1.8, cy - 1.0, cx - 1.8, cy + 3.0, w, col);
+            } else {
+                c.line(cx - 1.0, cy - 1.5, cx - 1.0, cy + 3.5, w, col);
+                c.line(cx + 1.0, cy - 1.5, cx + 1.0, cy + 3.5, w, col);
+            }
+        }
+        MenuGlyph::Restore => {
+            let n = 14;
+            let mut pts = Vec::new();
+            for k in 0..=n {
+                let a = (200.0 + 250.0 * k as f32 / n as f32).to_radians();
+                pts.push((cx + 5.5 * a.cos(), cy + 5.5 * a.sin()));
+            }
+            c.polyline(&pts, w, col);
+            let (x0, y0) = pts[0];
+            c.polyline(&[(x0 - 0.5, y0 - 3.2), (x0, y0), (x0 + 3.0, y0 - 0.6)], w, col);
+        }
+        MenuGlyph::NewFolder => {
+            c.polyline(&[(cx - 6.0, cy + 4.5), (cx - 6.0, cy - 4.5), (cx - 2.0, cy - 4.5), (cx - 0.5, cy - 3.0), (cx + 6.0, cy - 3.0), (cx + 6.0, cy + 4.5), (cx - 6.0, cy + 4.5)], w, col);
+            c.line(cx, cy - 0.5, cx, cy + 3.5, w, col);
+            c.line(cx - 2.0, cy + 1.5, cx + 2.0, cy + 1.5, w, col);
+        }
+        MenuGlyph::NewFile => {
+            c.polyline(&[(cx - 4.5, cy - 6.0), (cx + 1.5, cy - 6.0), (cx + 4.5, cy - 3.0), (cx + 4.5, cy + 6.0), (cx - 4.5, cy + 6.0), (cx - 4.5, cy - 6.0)], w, col);
+            c.line(cx - 2.0, cy + 0.5, cx + 2.0, cy + 0.5, w, col);
+            c.line(cx - 2.0, cy + 3.0, cx + 2.0, cy + 3.0, w, col);
+        }
+        MenuGlyph::List => {
+            for dy in [-4.0, 0.0, 4.0] {
+                c.fill_circle(cx - 5.0, cy + dy, 1.0, col);
+                c.line(cx - 2.5, cy + dy, cx + 6.0, cy + dy, w, col);
+            }
+        }
+        MenuGlyph::Eye => {
+            let mut top = Vec::new();
+            let mut bot = Vec::new();
+            for k in 0..=12 {
+                let x = -6.5 + 13.0 * k as f32 / 12.0;
+                let y = 4.2 * (1.0 - (x / 6.5).powi(2));
+                top.push((cx + x, cy - y));
+                bot.push((cx + x, cy + y));
+            }
+            c.polyline(&top, w, col);
+            c.polyline(&bot, w, col);
+            c.stroke_circle(cx, cy, 2.0, w, col);
+        }
+        MenuGlyph::Refresh => {
+            let n = 16;
+            let mut pts = Vec::new();
+            for k in 0..=n {
+                let a = (-60.0 + 290.0 * k as f32 / n as f32).to_radians();
+                pts.push((cx + 5.0 * a.cos(), cy + 5.0 * a.sin()));
+            }
+            c.polyline(&pts, w, col);
+            let (x0, y0) = pts[0];
+            c.polyline(&[(x0 - 3.2, y0 - 0.4), (x0, y0), (x0 + 0.4, y0 + 3.0)], w, col);
+        }
+        MenuGlyph::App => {
+            c.fill_rrect(cx - 6.0, cy - 6.0, 12.0, 12.0, 3.2, col.alpha(0.22));
+            c.stroke_rrect(cx - 6.0, cy - 6.0, 12.0, 12.0, 3.2, w, col);
+            c.fill_circle(cx, cy, 2.0, col);
+        }
+    }
+}

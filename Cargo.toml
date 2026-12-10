@@ -7,6 +7,9 @@ description = "Standalone Wayland Desktop Environment compositor built on Smitha
 license = "GPL-3.0-or-later"
 repository = "https://github.com/h3v3n/okay-de"
 
+[workspace]
+members = [".", "crates/okay-term"]
+
 [[bin]]
 name = "okay-de"
 path = "src/main.rs"

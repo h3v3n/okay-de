@@ -180,15 +180,6 @@ impl XdgShellHandler for OkayState {
             }
         }
         if self
-            .overlays
-            .window_context_menu
-            .as_ref()
-            .map(|(_, mid)| mid == &id)
-            .unwrap_or(false)
-        {
-            self.overlays.window_context_menu = None;
-        }
-        if self
             .last_titlebar_click
             .as_ref()
             .map(|(lid, _)| lid == &id)

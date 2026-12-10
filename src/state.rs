@@ -335,6 +335,12 @@ pub struct OkayState {
     pub active_clipboard_text: String,
     pub pending_screencopies: Vec<crate::screencopy::PendingScreencopy>,
     pub pending_native_screenshot: Option<(PathBuf, Option<Rectangle<i32, Logical>>)>,
+    /// Floating flash → thumbnail feedback of the last screenshot.
+    pub screenshot_preview: Option<crate::screenshot::ScreenshotPreview>,
+    /// True while a screenshot is being rendered offscreen (hides cursor and preview).
+    pub capturing_screenshot: bool,
+    /// Open right-click menu (desktop, icon, window, menu bar widgets).
+    pub context_menu: Option<crate::context_menu::ContextMenu>,
     pub pending_color_pick: Option<Point<i32, Logical>>,
     /// Button whose press was consumed by the color picker; its release must not reach clients.
     pub color_pick_swallowed_button: Option<u32>,
@@ -468,6 +474,9 @@ impl OkayState {
             active_clipboard_text: String::new(),
             pending_screencopies: Vec::new(),
             pending_native_screenshot: None,
+            screenshot_preview: None,
+            capturing_screenshot: false,
+            context_menu: None,
             pending_color_pick: None,
             color_pick_swallowed_button: None,
             caffeine_child: None,
@@ -1670,7 +1679,7 @@ impl OkayState {
             self.focus_window(&win_clone);
             if let Some(id) = win_clone.toplevel().map(|t| t.wl_surface().id()) {
                 if is_right_click {
-                    self.overlays.window_context_menu = Some((Point::from((px, py)), id));
+                    crate::context_menu::open_window_menu(self, Point::from((px, py)), id);
                 } else {
                     if !self.workspaces.always_on_top.remove(&id) {
                         self.workspaces.always_on_top.insert(id);
@@ -1891,6 +1900,7 @@ impl OkayState {
             self.animations.speed = cfg.anim_speed;
             self.animations.minimize_effect = cfg.minimize_effect;
             self.theme.active_border_color = self.panel.accent_f32();
+            crate::cursors::apply_prefs(&self.panel, false);
             self.retile_workspace();
             self.blur_dirty = true;
             tracing::info!("Hot-reloaded ~/.config/okay-de/config.toml");

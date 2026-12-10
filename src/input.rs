@@ -43,6 +43,8 @@ enum KeyAction {
     ToggleClipboard,
     LockScreen,
     TakeScreenshot,
+    /// Finished recording a shortcut for a slot (`None` = cancelled).
+    RecordShortcut(crate::settings::ShortcutSlot, Option<String>),
     AreaScreenshot,
     CancelAreaScreenshot,
     CloseFocused,
@@ -154,6 +156,17 @@ fn handle_keyboard_event<I: InputBackend>(state: &mut OkayState, event: I::Keybo
                 return FilterResult::Intercept(KeyAction::LockTypeChar('*'));
             }
 
+            // Shortcut recording (Settings -> Personalization): the next chord is captured.
+            if let Some(slot) = state.settings.recording_shortcut {
+                if raw_u32 == keysyms::KEY_Escape && !modifiers.logo && !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+                    return FilterResult::Intercept(KeyAction::RecordShortcut(slot, None));
+                }
+                if let Some(chord) = crate::keychord::KeyChord::from_press(modifiers, raw_u32) {
+                    return FilterResult::Intercept(KeyAction::RecordShortcut(slot, Some(chord.to_config_string())));
+                }
+                return FilterResult::Forward;
+            }
+
             // Escape cancels active interactive area screenshot selection
             if state.overlays.screenshot_selecting && raw_u32 == keysyms::KEY_Escape {
                 return FilterResult::Intercept(KeyAction::CancelAreaScreenshot);
@@ -260,14 +273,23 @@ fn handle_keyboard_event<I: InputBackend>(state: &mut OkayState, event: I::Keybo
                 return FilterResult::Intercept(KeyAction::LockScreen);
             }
 
-            // Super + Shift + S -> Interactive Area Screenshot
-            if modifiers.logo && modifiers.shift && (raw_u32 == keysyms::KEY_s || raw_u32 == keysyms::KEY_S) {
+            // Configurable screenshot shortcuts (Settings -> Personalization -> Screenshots).
+            // Defaults: Super+Shift+S (region) and Print (full screen); Super+S stays a fixed
+            // full-screen alias.
+            if crate::keychord::KeyChord::parse(&state.panel.screenshot_area_keys)
+                .map(|c| c.matches(modifiers, raw_u32))
+                .unwrap_or(false)
+            {
                 return FilterResult::Intercept(KeyAction::AreaScreenshot);
             }
-
-            // PrintScreen or Super + S -> Take Full Screenshot
-            if raw_u32 == keysyms::KEY_Print
-                || (modifiers.logo && (raw_u32 == keysyms::KEY_s || raw_u32 == keysyms::KEY_S))
+            if crate::keychord::KeyChord::parse(&state.panel.screenshot_full_keys)
+                .map(|c| c.matches(modifiers, raw_u32))
+                .unwrap_or(false)
+                || (modifiers.logo
+                    && !modifiers.shift
+                    && !modifiers.ctrl
+                    && !modifiers.alt
+                    && (raw_u32 == keysyms::KEY_s || raw_u32 == keysyms::KEY_S))
             {
                 return FilterResult::Intercept(KeyAction::TakeScreenshot);
             }
@@ -457,9 +479,7 @@ fn handle_keyboard_event<I: InputBackend>(state: &mut OkayState, event: I::Keybo
             if raw_u32 == keysyms::KEY_Escape
                 && (state.overlays.overview_open
                     || state.overlays.clipboard_open
-                    || state.overlays.window_context_menu.is_some()
-                    || state.overlays.context_menu_pos.is_some()
-                    || state.overlays.icon_context_menu.is_some()
+                    || state.context_menu.is_some()
                     || state.overlays.properties_modal.is_some()
                     || state.overlays.control_center_open
                     || state.overlays.calendar_open
@@ -526,6 +546,9 @@ fn execute_key_action(state: &mut OkayState, action: KeyAction) {
             state.overlays.lock_error = false;
             state.overlays.overview_open = false;
             state.panel.launcher_open = false;
+        }
+        KeyAction::RecordShortcut(slot, chord) => {
+            crate::settings::finish_shortcut_recording(state, slot, chord);
         }
         KeyAction::TakeScreenshot => {
             crate::overlays::take_screenshot(state);
@@ -704,9 +727,7 @@ fn execute_key_action(state: &mut OkayState, action: KeyAction) {
             state.overlays.clipboard_search.clear();
             state.overlays.sysmon_popup_open = false;
             state.overlays.color_picker_active = false;
-            state.overlays.window_context_menu = None;
-            state.overlays.context_menu_pos = None;
-            state.overlays.icon_context_menu = None;
+            state.context_menu = None;
             state.overlays.properties_modal = None;
             state.overlays.control_center_open = false;
             state.overlays.calendar_open = false;
@@ -994,6 +1015,18 @@ fn handle_pointer_button<I: InputBackend>(state: &mut OkayState, event: I::Point
             return;
         }
 
+        // An open context menu gets the press first (item, submenu or click-away).
+        if crate::context_menu::handle_press(state, pos, button) {
+            state.color_pick_swallowed_button = Some(button);
+            return;
+        }
+
+        // Floating screenshot thumbnail / action bar sits above everything.
+        if crate::screenshot::handle_click(state, pos, button) {
+            state.color_pick_swallowed_button = Some(button);
+            return;
+        }
+
         let super_held = state.super_pressed
             || state
                 .seat
@@ -1117,6 +1150,11 @@ fn handle_pointer_button<I: InputBackend>(state: &mut OkayState, event: I::Point
 
         // Right-click (0x111) on Dock / Launcher -> Pin/Unpin Context Menu
         if button == 0x111 && !super_held && crate::panel::handle_panel_right_click(state, pos) {
+            return;
+        }
+
+        // Right-click on the menu bar -> widget quick settings + Menu Bar Settings
+        if button == 0x111 && !super_held && crate::context_menu::open_topbar_menu(state, pos) {
             return;
         }
 

@@ -40,7 +40,7 @@ impl VectorIconKind {
             return Self::Folder;
         }
         let s = format!("{} {}", name.to_lowercase(), exec.to_lowercase());
-        if s.contains("terminal") || s.contains("foot") || s.contains("kitty") || s.contains("alacritty") || s.contains("wezterm") || s.contains("konsole") || s.contains("xterm") {
+        if s.contains("terminal") || s.contains("okay-term") || s.contains("foot") || s.contains("kitty") || s.contains("alacritty") || s.contains("wezterm") || s.contains("konsole") || s.contains("xterm") {
             Self::Terminal
         } else if s.contains("firefox") || s.contains("chrom") || s.contains("brave") || s.contains("browser") || s.contains("floorp") || s.contains("zen") {
             Self::Browser
@@ -175,6 +175,11 @@ fn icon_theme_roots() -> Vec<PathBuf> {
     roots.push(PathBuf::from("/var/lib/flatpak/exports/share/icons"));
     roots.push(PathBuf::from("/usr/local/share/icons"));
     roots.push(PathBuf::from("/usr/share/icons"));
+    // Development trees: the repo's generated `icons/okay-icons` theme (cwd or next to the binary).
+    roots.push(PathBuf::from("icons"));
+    if let Some(root) = std::env::current_exe().ok().and_then(|e| e.parent()?.parent()?.parent().map(|p| p.join("icons"))) {
+        roots.push(root);
+    }
     roots
 }
 
@@ -602,6 +607,9 @@ pub fn draw_vector_squircle_icon(
     size: i32,
     kind: VectorIconKind,
 ) {
+    if crate::icon_set::draw_app_tile(canvas, x, y, size.max(8), kind) {
+        return;
+    }
     let s = size.max(18);
     let (top_rgb, bot_rgb) = match kind {
         VectorIconKind::Home => ([72, 178, 255], [32, 114, 224]),
@@ -796,45 +804,22 @@ pub fn draw_thick_line(canvas: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32, 
     }
 }
 
-fn draw_arc_aa(canvas: &mut Canvas, cx: f32, cy: f32, radius: f32, start_deg: f32, end_deg: f32, thickness: f32, color: [u8; 4]) {
-    let steps = ((end_deg - start_deg).abs() * 0.45).ceil().max(6.0) as i32;
-    for i in 0..=steps {
-        let deg = start_deg + (end_deg - start_deg) * (i as f32 / steps as f32);
-        let rad = deg.to_radians();
-        canvas.fill_circle_aa(cx + rad.cos() * radius, cy + rad.sin() * radius, thickness, color);
-    }
-}
 
 /// Crisp vector Wi-Fi signal fan centered horizontally at `cx`, base dot at `cy`.
 pub fn draw_wifi_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
-    canvas.fill_circle_aa(cx, cy, 1.5 * scale, color);
-    draw_arc_aa(canvas, cx, cy, 4.2 * scale, -135.0, -45.0, 0.95 * scale, color);
-    draw_arc_aa(canvas, cx, cy, 7.6 * scale, -135.0, -45.0, 0.95 * scale, color);
-    draw_arc_aa(canvas, cx, cy, 11.0 * scale, -135.0, -45.0, 0.95 * scale, color);
+    // Base dot sits at (cx, cy); the 16-grid symbol has its dot at y = 13.4.
+    let b = 19.4 * scale;
+    crate::icon_set::draw_symbol(canvas, crate::icon_set::Symbol::Wifi, cx, cy - 5.4 * b / 16.0, b, color);
 }
 
 /// Crisp vector Bluetooth rune centered at `(cx, cy)`.
 pub fn draw_bluetooth_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
-    let r = 0.9 * scale;
-    draw_thick_line(canvas, cx, cy - 6.5 * scale, cx, cy + 6.5 * scale, r, color);
-    draw_thick_line(canvas, cx, cy - 6.5 * scale, cx + 4.2 * scale, cy - 3.0 * scale, r, color);
-    draw_thick_line(canvas, cx + 4.2 * scale, cy - 3.0 * scale, cx - 3.8 * scale, cy + 3.2 * scale, r, color);
-    draw_thick_line(canvas, cx, cy + 6.5 * scale, cx + 4.2 * scale, cy + 3.0 * scale, r, color);
-    draw_thick_line(canvas, cx + 4.2 * scale, cy + 3.0 * scale, cx - 3.8 * scale, cy - 3.2 * scale, r, color);
+    crate::icon_set::draw_symbol(canvas, crate::icon_set::Symbol::Bluetooth, cx, cy, 18.0 * scale, color);
 }
 
 /// Crisp vector Master-Stack tiling layout glyph centered at `(cx, cy)`.
 pub fn draw_tiling_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
-    let left_x = (cx - 6.0 * scale).round() as i32;
-    let top_y = (cy - 5.5 * scale).round() as i32;
-    let mw = (5.0 * scale).round().max(3.0) as i32;
-    let mh = (11.0 * scale).round().max(6.0) as i32;
-    let rw = (5.5 * scale).round().max(3.0) as i32;
-    let rh = (4.5 * scale).round().max(2.0) as i32;
-    let rx = (cx + 1.0 * scale).round() as i32;
-    canvas.fill_rounded_rect_aa(left_x, top_y, mw, mh, 1, color);
-    canvas.fill_rounded_rect_aa(rx, top_y, rw, rh, 1, color);
-    canvas.fill_rounded_rect_aa(rx, top_y + mh - rh, rw, rh, 1, color);
+    crate::icon_set::draw_symbol(canvas, crate::icon_set::Symbol::Tiling, cx, cy, 15.0 * scale, color);
 }
 
 /// Helper: blends a single subpixel-antialiased pixel onto `canvas`.
@@ -852,76 +837,14 @@ fn blend_aa_px(canvas: &mut Canvas, px: i32, py: i32, cov: f32, color: [u8; 4]) 
 /// Crisp anti-aliased vector Notification Bell centered at `(cx, cy)`.
 pub fn draw_bell_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
     let s = scale.clamp(0.7, 2.0);
-    // Top knob
-    canvas.fill_circle_aa(cx, cy - 5.2 * s, 1.3 * s, color);
-    // Bell dome + flared skirt with smooth subpixel AA coverage
-    let top_f = cy - 4.3 * s;
-    let bot_f = cy + 2.9 * s;
-    let y0 = (top_f - 1.0).floor() as i32;
-    let y1 = (bot_f + 1.0).ceil() as i32;
-    let x0 = (cx - 6.8 * s - 1.0).floor() as i32;
-    let x1 = (cx + 6.8 * s + 1.0).ceil() as i32;
-    let h = (bot_f - top_f).max(1.0);
-    for py in y0..=y1 {
-        let fy = py as f32 + 0.5;
-        let v_cov = (fy - top_f + 0.5).clamp(0.0, 1.0).min((bot_f - fy + 0.5).clamp(0.0, 1.0));
-        if v_cov <= 0.0 {
-            continue;
-        }
-        let t = ((fy - top_f) / h).clamp(0.0, 1.0);
-        let half_w = if t < 0.55 {
-            (4.2 * s) * (1.0 - (1.0 - t / 0.55).powi(2)).sqrt()
-        } else if t < 0.82 {
-            4.2 * s
-        } else {
-            4.2 * s + ((t - 0.82) / 0.18) * 1.8 * s
-        };
-        for px in x0..=x1 {
-            let fx = px as f32 + 0.5;
-            let h_cov = (half_w - (fx - cx).abs() + 0.5).clamp(0.0, 1.0);
-            blend_aa_px(canvas, px, py, h_cov * v_cov, color);
-        }
-    }
-    // Bottom clapper
-    canvas.fill_circle_aa(cx, cy + 4.4 * s, 1.45 * s, color);
+    crate::icon_set::draw_symbol(canvas, crate::icon_set::Symbol::Bell, cx, cy, 16.0 * s, color);
 }
 
 /// Crisp anti-aliased vector Speaker icon with sound waves (or mute cross) centered vertically at `cy`.
 pub fn draw_speaker_glyph(canvas: &mut Canvas, left_x: f32, cy: f32, muted: bool, scale: f32, color: [u8; 4]) {
     let s = scale.clamp(0.7, 2.0);
-    let x_start = left_x;
-    let x_mid = left_x + 3.2 * s;
-    let x_end = left_x + 7.2 * s;
-    let px0 = (x_start - 1.0).floor() as i32;
-    let px1 = (x_end + 1.0).ceil() as i32;
-    let py0 = (cy - 5.6 * s - 1.0).floor() as i32;
-    let py1 = (cy + 5.6 * s + 1.0).ceil() as i32;
-    for px in px0..=px1 {
-        let fx = px as f32 + 0.5;
-        let h_cov = (fx - x_start + 0.5).clamp(0.0, 1.0).min((x_end - fx + 0.5).clamp(0.0, 1.0));
-        if h_cov <= 0.0 {
-            continue;
-        }
-        let half_h = if fx <= x_mid {
-            2.2 * s
-        } else {
-            let t = ((fx - x_mid) / (x_end - x_mid).max(0.5)).clamp(0.0, 1.0);
-            2.2 * s + t * 3.0 * s
-        };
-        for py in py0..=py1 {
-            let fy = py as f32 + 0.5;
-            let v_cov = (half_h - (fy - cy).abs() + 0.5).clamp(0.0, 1.0);
-            blend_aa_px(canvas, px, py, h_cov * v_cov, color);
-        }
-    }
-    if muted {
-        let xcol = [255, 108, 104, color[3]];
-        draw_thick_line(canvas, left_x + 9.2 * s, cy - 2.8 * s, left_x + 13.4 * s, cy + 2.8 * s, 0.9 * s, xcol);
-        draw_thick_line(canvas, left_x + 13.4 * s, cy - 2.8 * s, left_x + 9.2 * s, cy + 2.8 * s, 0.9 * s, xcol);
-    } else {
-        draw_arc_aa(canvas, left_x + 6.4 * s, cy, 3.8 * s, -44.0, 44.0, 0.8 * s, color);
-        draw_arc_aa(canvas, left_x + 6.4 * s, cy, 6.4 * s, -48.0, 48.0, 0.8 * s, color);
-    }
+    let sym = if muted { crate::icon_set::Symbol::SpeakerMuted } else { crate::icon_set::Symbol::Speaker };
+    crate::icon_set::draw_symbol(canvas, sym, left_x + 7.0 * s, cy, 16.0 * s, color);
 }
 
 /// Crisp vector Battery icon with fill level at `(x, cy)`.
@@ -939,40 +862,8 @@ pub fn draw_battery_glyph(canvas: &mut Canvas, x: i32, cy: i32, percent: i32, co
 /// Crisp anti-aliased Material 3 vector Shield icon centered at `(cx, cy)`.
 pub fn draw_shield_glyph(canvas: &mut Canvas, cx: f32, cy: f32, active: bool, scale: f32, color: [u8; 4]) {
     let s = scale.clamp(0.7, 2.0);
-    let top_f = cy - 6.0 * s;
-    let bot_f = cy + 6.5 * s;
-    let h = (bot_f - top_f).max(1.0);
-    let y0 = (top_f - 1.0).floor() as i32;
-    let y1 = (bot_f + 1.0).ceil() as i32;
-    let x0 = (cx - 5.2 * s - 1.0).floor() as i32;
-    let x1 = (cx + 5.2 * s + 1.0).ceil() as i32;
-    for py in y0..=y1 {
-        let fy = py as f32 + 0.5;
-        let v_cov = (fy - top_f + 0.5).clamp(0.0, 1.0).min((bot_f - fy + 0.5).clamp(0.0, 1.0));
-        if v_cov <= 0.0 {
-            continue;
-        }
-        let t = ((fy - top_f) / h).clamp(0.0, 1.0);
-        let half_w = if t < 0.15 {
-            (4.8 * s) * (0.65 + 0.35 * (t / 0.15))
-        } else if t < 0.45 {
-            4.8 * s
-        } else {
-            let k = (t - 0.45) / 0.55;
-            (4.8 * s) * (1.0 - k * k)
-        };
-        for px in x0..=x1 {
-            let fx = px as f32 + 0.5;
-            let h_cov = (half_w - (fx - cx).abs() + 0.5).clamp(0.0, 1.0);
-            blend_aa_px(canvas, px, py, h_cov * v_cov, color);
-        }
-    }
-    if active {
-        // Subtle dark checkmark inside active shield
-        let chk_col = [20, 24, 36, 230];
-        draw_thick_line(canvas, cx - 2.3 * s, cy + 0.2 * s, cx - 0.5 * s, cy + 2.2 * s, 0.8 * s, chk_col);
-        draw_thick_line(canvas, cx - 0.5 * s, cy + 2.2 * s, cx + 2.6 * s, cy - 1.8 * s, 0.8 * s, chk_col);
-    }
+    let sym = if active { crate::icon_set::Symbol::ShieldCheck } else { crate::icon_set::Symbol::Shield };
+    crate::icon_set::draw_symbol(canvas, sym, cx, cy, 16.0 * s, color);
 }
 
 // ============================================================================
@@ -983,243 +874,64 @@ pub fn draw_shield_glyph(canvas: &mut Canvas, cx: f32, cy: f32, active: bool, sc
 /// Processor chip: outlined die with a solid core and pins on every side.
 pub fn draw_cpu_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
     let s = scale.clamp(0.6, 2.5);
-    let half = 4.6 * s;
-    let x = (cx - half).round() as i32;
-    let y = (cy - half).round() as i32;
-    let d = (half * 2.0).round() as i32;
-    let r = (2.0 * s).round() as i32;
-    canvas.stroke_rounded_rect_aa(x, y, d, d, r, color);
-    canvas.stroke_rounded_rect_aa(x + 1, y + 1, d - 2, d - 2, (r - 1).max(1), color);
-    let core = (3.6 * s).round().max(2.0) as i32;
-    canvas.fill_rounded_rect_aa(
-        (cx - core as f32 * 0.5).round() as i32,
-        (cy - core as f32 * 0.5).round() as i32,
-        core,
-        core,
-        1,
-        color,
-    );
-    for k in [-2.4f32, 0.0, 2.4] {
-        let o = k * s;
-        draw_thick_line(canvas, cx + o, cy - half - 2.2 * s, cx + o, cy - half, 0.55 * s, color);
-        draw_thick_line(canvas, cx + o, cy + half, cx + o, cy + half + 2.2 * s, 0.55 * s, color);
-        draw_thick_line(canvas, cx - half - 2.2 * s, cy + o, cx - half, cy + o, 0.55 * s, color);
-        draw_thick_line(canvas, cx + half, cy + o, cx + half + 2.2 * s, cy + o, 0.55 * s, color);
-    }
+    crate::icon_set::draw_symbol(canvas, crate::icon_set::Symbol::Cpu, cx, cy, 16.0 * s, color);
 }
 
 /// Memory module: horizontal stick with contact notches.
 pub fn draw_memory_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
     let s = scale.clamp(0.6, 2.5);
-    let w = (14.0 * s).round() as i32;
-    let h = (7.0 * s).round().max(4.0) as i32;
-    let x = (cx - w as f32 * 0.5).round() as i32;
-    let y = (cy - h as f32 * 0.5 - 1.0 * s).round() as i32;
-    canvas.fill_rounded_rect_aa(x, y, w, h, (1.6 * s).round() as i32, color);
-    for k in 0..4 {
-        let px = cx - 5.4 * s + k as f32 * 3.6 * s;
-        draw_thick_line(canvas, px, cy + h as f32 * 0.5, px, cy + h as f32 * 0.5 + 2.0 * s, 0.6 * s, color);
-    }
+    crate::icon_set::draw_symbol(canvas, crate::icon_set::Symbol::Memory, cx, cy, 16.0 * s, color);
 }
 
 /// Eyedropper / pipette pointing down-left.
 pub fn draw_pipette_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
     let s = scale.clamp(0.6, 2.5);
-    // Squeeze bulb (top-right)
-    canvas.fill_circle_aa(cx + 4.2 * s, cy - 4.2 * s, 2.6 * s, color);
-    // Collar
-    draw_thick_line(canvas, cx + 0.8 * s, cy - 4.6 * s, cx + 4.6 * s, cy - 0.8 * s, 1.0 * s, color);
-    // Glass tube toward the tip
-    draw_thick_line(canvas, cx + 2.4 * s, cy - 2.4 * s, cx - 4.4 * s, cy + 4.4 * s, 0.95 * s, color);
-    // Tip drop
-    canvas.fill_circle_aa(cx - 5.4 * s, cy + 5.4 * s, 0.9 * s, color);
+    crate::icon_set::draw_symbol(canvas, crate::icon_set::Symbol::Pipette, cx, cy, 16.0 * s, color);
 }
 
 /// Coffee cup with handle and steam (Caffeine / keep-awake).
 pub fn draw_cup_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, filled: bool, color: [u8; 4]) {
     let s = scale.clamp(0.6, 2.5);
-    let w = (9.0 * s).round() as i32;
-    let h = (7.0 * s).round() as i32;
-    let x = (cx - 6.0 * s).round() as i32;
-    let y = (cy - 1.5 * s).round() as i32;
-    if filled {
-        canvas.fill_rounded_rect_aa(x, y, w, h, (2.2 * s).round() as i32, color);
-    } else {
-        canvas.stroke_rounded_rect_aa(x, y, w, h, (2.2 * s).round() as i32, color);
-        canvas.stroke_rounded_rect_aa(x + 1, y + 1, w - 2, h - 2, (1.6 * s).round() as i32, [color[0], color[1], color[2], color[3] / 2]);
-    }
-    // Handle
-    draw_arc_aa(canvas, cx + 3.4 * s, cy + 2.0 * s, 2.0 * s, -80.0, 80.0, 0.6 * s, color);
-    // Steam
-    for k in [-3.4f32, -0.6] {
-        let sx = cx + k * s;
-        draw_thick_line(canvas, sx, cy - 3.0 * s, sx + 0.8 * s, cy - 4.6 * s, 0.5 * s, color);
-        draw_thick_line(canvas, sx + 0.8 * s, cy - 4.6 * s, sx, cy - 6.2 * s, 0.5 * s, color);
-    }
+    let sym = if filled { crate::icon_set::Symbol::CupSteam } else { crate::icon_set::Symbol::Cup };
+    crate::icon_set::draw_symbol(canvas, sym, cx, cy - 1.0 * s, 16.0 * s, color);
 }
 
 /// Sun with rays (brightness / light appearance).
 pub fn draw_sun_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
     let s = scale.clamp(0.6, 2.5);
-    canvas.fill_circle_aa(cx, cy, 3.0 * s, color);
-    for k in 0..8 {
-        let ang = k as f32 * std::f32::consts::FRAC_PI_4;
-        let (sn, cs) = ang.sin_cos();
-        draw_thick_line(canvas, cx + cs * 5.0 * s, cy + sn * 5.0 * s, cx + cs * 6.8 * s, cy + sn * 6.8 * s, 0.6 * s, color);
-    }
+    crate::icon_set::draw_symbol(canvas, crate::icon_set::Symbol::Sun, cx, cy, 16.0 * s, color);
 }
 
 /// Crescent moon (dark appearance), rasterized as `circle A minus circle B` coverage so it works
 /// on any (including translucent) background.
 pub fn draw_moon_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
     let s = scale.clamp(0.6, 2.5);
-    let ra = 5.6 * s;
-    let (bx, by, rb) = (cx + 2.8 * s, cy - 2.2 * s, 4.6 * s);
-    let x0 = (cx - ra - 1.0).floor() as i32;
-    let x1 = (cx + ra + 1.0).ceil() as i32;
-    let y0 = (cy - ra - 1.0).floor() as i32;
-    let y1 = (cy + ra + 1.0).ceil() as i32;
-    for py in y0..=y1 {
-        for px in x0..=x1 {
-            let fx = px as f32 + 0.5;
-            let fy = py as f32 + 0.5;
-            let cov_a = (ra - ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() + 0.5).clamp(0.0, 1.0);
-            let cov_b = (rb - ((fx - bx).powi(2) + (fy - by).powi(2)).sqrt() + 0.5).clamp(0.0, 1.0);
-            blend_aa_px(canvas, px, py, cov_a * (1.0 - cov_b), color);
-        }
-    }
+    crate::icon_set::draw_symbol(canvas, crate::icon_set::Symbol::Moon, cx, cy, 16.0 * s, color);
 }
 
-/// 3x3 grid of rounded dots (Applications / Launchpad).
-pub fn draw_grid_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
-    let s = scale.clamp(0.6, 4.0);
-    for r in -1..=1 {
-        for c in -1..=1 {
-            let d = (3.2 * s).round().max(2.0) as i32;
-            let x = (cx + c as f32 * 4.8 * s - d as f32 * 0.5).round() as i32;
-            let y = (cy + r as f32 * 4.8 * s - d as f32 * 0.5).round() as i32;
-            canvas.fill_rounded_rect_aa(x, y, d, d, (1.0 * s).round().max(1.0) as i32, color);
-        }
-    }
-}
 
 /// Two sparkle stars (animation / effects).
 pub fn draw_sparkle_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
     let s = scale.clamp(0.6, 2.5);
-    let star = |canvas: &mut Canvas, x: f32, y: f32, r: f32| {
-        draw_thick_line(canvas, x, y - r, x, y + r, 0.55 * s, color);
-        draw_thick_line(canvas, x - r, y, x + r, y, 0.55 * s, color);
-        canvas.fill_circle_aa(x, y, r * 0.32, color);
-    };
-    star(canvas, cx - 1.6 * s, cy + 1.0 * s, 5.0 * s);
-    star(canvas, cx + 4.2 * s, cy - 4.0 * s, 2.6 * s);
+    crate::icon_set::draw_symbol(canvas, crate::icon_set::Symbol::Sparkle, cx, cy, 16.0 * s, color);
 }
 
 /// Gear with a see-through hub (Settings shortcut glyph), coverage-based for any background.
 pub fn draw_gear_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
     let s = scale.clamp(0.6, 2.5);
-    let body = 4.8 * s;
-    let hole = 2.0 * s;
-    let teeth: Vec<(f32, f32)> = (0..8)
-        .map(|k| {
-            let ang = k as f32 * std::f32::consts::FRAC_PI_4;
-            (cx + ang.cos() * 5.2 * s, cy + ang.sin() * 5.2 * s)
-        })
-        .collect();
-    let tooth_r = 1.6 * s;
-    let ext = 5.2 * s + tooth_r + 1.0;
-    for py in (cy - ext).floor() as i32..=(cy + ext).ceil() as i32 {
-        for px in (cx - ext).floor() as i32..=(cx + ext).ceil() as i32 {
-            let fx = px as f32 + 0.5;
-            let fy = py as f32 + 0.5;
-            let dc = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-            let mut cov = (body - dc + 0.5).clamp(0.0, 1.0);
-            for (tx, ty) in &teeth {
-                let dt = ((fx - tx).powi(2) + (fy - ty).powi(2)).sqrt();
-                cov = cov.max((tooth_r - dt + 0.5).clamp(0.0, 1.0));
-            }
-            let cut = (hole - dc + 0.5).clamp(0.0, 1.0);
-            blend_aa_px(canvas, px, py, cov * (1.0 - cut), color);
-        }
-    }
+    crate::icon_set::draw_symbol(canvas, crate::icon_set::Symbol::Gear, cx, cy, 16.0 * s, color);
 }
 
-/// Monitor / display outline.
-pub fn draw_display_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4], hole: [u8; 4]) {
-    let s = scale.clamp(0.6, 2.5);
-    let w = (14.0 * s).round() as i32;
-    let h = (9.5 * s).round() as i32;
-    let x = (cx - w as f32 * 0.5).round() as i32;
-    let y = (cy - 6.0 * s).round() as i32;
-    canvas.fill_rounded_rect_aa(x, y, w, h, (1.8 * s).round() as i32, color);
-    let b = (1.6 * s).round().max(1.0) as i32;
-    canvas.fill_rounded_rect_aa(x + b, y + b, w - b * 2, h - b * 2, 1, hole);
-    draw_thick_line(canvas, cx, y as f32 + h as f32, cx, cy + 5.0 * s, 0.7 * s, color);
-    draw_thick_line(canvas, cx - 3.2 * s, cy + 5.4 * s, cx + 3.2 * s, cy + 5.4 * s, 0.7 * s, color);
-}
 
-/// Computer mouse outline with wheel.
-pub fn draw_mouse_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4], hole: [u8; 4]) {
-    let s = scale.clamp(0.6, 2.5);
-    let w = (9.0 * s).round() as i32;
-    let h = (13.0 * s).round() as i32;
-    let x = (cx - w as f32 * 0.5).round() as i32;
-    let y = (cy - h as f32 * 0.5).round() as i32;
-    canvas.fill_rounded_rect_aa(x, y, w, h, w / 2, color);
-    let b = (1.4 * s).round().max(1.0) as i32;
-    canvas.fill_rounded_rect_aa(x + b, y + b, w - b * 2, h - b * 2, (w - b * 2) / 2, hole);
-    draw_thick_line(canvas, cx, cy - 4.0 * s, cx, cy - 1.6 * s, 0.6 * s, color);
-}
 
-/// Keyboard key-cap grid.
-pub fn draw_keyboard_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4], hole: [u8; 4]) {
-    let s = scale.clamp(0.6, 2.5);
-    let w = (15.0 * s).round() as i32;
-    let h = (10.0 * s).round() as i32;
-    let x = (cx - w as f32 * 0.5).round() as i32;
-    let y = (cy - h as f32 * 0.5).round() as i32;
-    canvas.fill_rounded_rect_aa(x, y, w, h, (2.0 * s).round() as i32, color);
-    for r in 0..2 {
-        for c in 0..4 {
-            canvas.fill_circle_aa(
-                cx - 4.8 * s + c as f32 * 3.2 * s,
-                cy - 1.8 * s + r as f32 * 3.0 * s,
-                0.8 * s,
-                hole,
-            );
-        }
-    }
-    canvas.fill_rounded_rect_aa(
-        (cx - 3.5 * s).round() as i32,
-        (cy + 2.6 * s).round() as i32,
-        (7.0 * s).round() as i32,
-        (1.4 * s).round().max(1.0) as i32,
-        1,
-        hole,
-    );
-}
 
-/// Info "i" inside a ring.
-pub fn draw_info_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4], hole: [u8; 4]) {
-    let s = scale.clamp(0.6, 2.5);
-    canvas.fill_circle_aa(cx, cy, 6.6 * s, color);
-    canvas.fill_circle_aa(cx, cy - 3.0 * s, 1.0 * s, hole);
-    draw_thick_line(canvas, cx, cy - 0.6 * s, cx, cy + 3.6 * s, 0.85 * s, hole);
-}
 
-/// Wrench / slider "tweaks" glyph: three horizontal sliders with knobs.
-pub fn draw_sliders_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
-    let s = scale.clamp(0.6, 2.5);
-    for (row, knob) in [(-4.0f32, 2.6f32), (0.0, -2.8), (4.0, 0.8)] {
-        draw_thick_line(canvas, cx - 6.0 * s, cy + row * s, cx + 6.0 * s, cy + row * s, 0.5 * s, color);
-        canvas.fill_circle_aa(cx + knob * s, cy + row * s, 1.7 * s, color);
-    }
-}
 
 /// Category glyph kinds used by the macOS-style System Settings sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsGlyph {
     Appearance,
+    Personalization,
     Displays,
     Network,
     Bluetooth,
@@ -1236,6 +948,7 @@ pub enum SettingsGlyph {
 pub fn draw_settings_badge(canvas: &mut Canvas, x: i32, y: i32, size: i32, glyph: SettingsGlyph) {
     let tint: [u8; 3] = match glyph {
         SettingsGlyph::Appearance => [64, 64, 72],
+        SettingsGlyph::Personalization => [175, 82, 222],
         SettingsGlyph::Displays => [52, 120, 246],
         SettingsGlyph::Network => [52, 120, 246],
         SettingsGlyph::Bluetooth => [52, 120, 246],
@@ -1247,38 +960,21 @@ pub fn draw_settings_badge(canvas: &mut Canvas, x: i32, y: i32, size: i32, glyph
         SettingsGlyph::Privacy => [48, 176, 96],
         SettingsGlyph::Tweaks => [242, 140, 40],
     };
-    let r = (size as f32 * 0.24).round() as i32;
-    canvas.fill_rounded_rect_aa(x, y, size, size, r, [tint[0], tint[1], tint[2], 255]);
-    let cx = x as f32 + size as f32 * 0.5;
-    let cy = y as f32 + size as f32 * 0.5;
-    let sc = size as f32 / 22.0;
-    let white = [255, 255, 255, 255];
-    let hole = [tint[0], tint[1], tint[2], 255];
-    match glyph {
-        SettingsGlyph::Appearance => {
-            // Half-filled circle (light / dark)
-            canvas.fill_circle_aa(cx, cy, 6.0 * sc, white);
-            canvas.fill_circle_aa(cx, cy, 4.6 * sc, hole);
-            let half_w = (4.6 * sc).round() as i32;
-            for py in (cy - 4.6 * sc).floor() as i32..=(cy + 4.6 * sc).ceil() as i32 {
-                let dy = py as f32 + 0.5 - cy;
-                let span = ((4.6 * sc).powi(2) - dy * dy).max(0.0).sqrt();
-                if span > 0.0 {
-                    canvas.fill_rect_blend(cx.round() as i32, py, (span.round() as i32).min(half_w), 1, white);
-                }
-            }
-        }
-        SettingsGlyph::Displays => draw_display_glyph(canvas, cx, cy, 0.95 * sc, white, hole),
-        SettingsGlyph::Network => draw_wifi_glyph(canvas, cx, cy + 4.5 * sc, 0.78 * sc, white),
-        SettingsGlyph::Bluetooth => draw_bluetooth_glyph(canvas, cx, cy, 1.0 * sc, white),
-        SettingsGlyph::Sound => draw_speaker_glyph(canvas, cx - 5.5 * sc, cy, false, 0.95 * sc, white),
-        SettingsGlyph::MouseKeyboard => draw_mouse_glyph(canvas, cx, cy, 0.95 * sc, white, hole),
-        SettingsGlyph::Apps => draw_grid_glyph(canvas, cx, cy, 0.75 * sc, white),
-        SettingsGlyph::About => draw_info_glyph(canvas, cx, cy, 0.95 * sc, white, hole),
-        SettingsGlyph::Keyboard => draw_keyboard_glyph(canvas, cx, cy, 0.95 * sc, white, hole),
-        SettingsGlyph::Privacy => draw_shield_glyph(canvas, cx, cy, false, 1.0 * sc, white),
-        SettingsGlyph::Tweaks => draw_sliders_glyph(canvas, cx, cy, 0.95 * sc, white),
-    }
+    let sym = match glyph {
+        SettingsGlyph::Appearance => crate::icon_set::Symbol::Contrast,
+        SettingsGlyph::Personalization => crate::icon_set::Symbol::Brush,
+        SettingsGlyph::Displays => crate::icon_set::Symbol::Display,
+        SettingsGlyph::Network => crate::icon_set::Symbol::Wifi,
+        SettingsGlyph::Bluetooth => crate::icon_set::Symbol::Bluetooth,
+        SettingsGlyph::Sound => crate::icon_set::Symbol::Speaker,
+        SettingsGlyph::MouseKeyboard => crate::icon_set::Symbol::Mouse,
+        SettingsGlyph::Apps => crate::icon_set::Symbol::Grid,
+        SettingsGlyph::About => crate::icon_set::Symbol::Info,
+        SettingsGlyph::Keyboard => crate::icon_set::Symbol::Keyboard,
+        SettingsGlyph::Privacy => crate::icon_set::Symbol::ShieldCheck,
+        SettingsGlyph::Tweaks => crate::icon_set::Symbol::Sliders,
+    };
+    crate::icon_set::draw_badge(canvas, x, y, size, tint, sym);
 }
 
 /// Draws the Dock "Applications" (Launchpad) squircle icon: graphite gradient with a 3x3 colored grid.
@@ -1383,4 +1079,9 @@ pub fn draw_okay_logo(canvas: &mut Canvas, cx: f32, cy: f32, radius: f32, accent
             blend_aa_px(canvas, px, py, cov, [col[0] as u8, col[1] as u8, col[2] as u8, 255]);
         }
     }
+}
+
+/// Menu bar Screenshot glyph: viewfinder corner brackets around a dashed selection dot.
+pub fn draw_screenshot_glyph(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, color: [u8; 4]) {
+    crate::icon_set::draw_symbol(canvas, crate::icon_set::Symbol::Screenshot, cx, cy, 16.0 * scale, color);
 }

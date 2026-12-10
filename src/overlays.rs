@@ -24,7 +24,6 @@ use smithay::{
 use crate::{
     panel::{contrast_fg, rect_contains, window_title_str, Canvas},
     render::OkayRenderElements,
-    settings::SettingsTab,
     state::OkayState,
 };
 
@@ -106,9 +105,6 @@ pub struct OverlaysState {
     pub screenshot_selecting: bool,
     pub screenshot_start: Option<Point<f64, Logical>>,
     pub screenshot_current: Option<Point<f64, Logical>>,
-    pub context_menu_pos: Option<Point<i32, Logical>>,
-    pub icon_context_menu: Option<(Point<i32, Logical>, usize)>,
-    pub window_context_menu: Option<(Point<i32, Logical>, ObjectId)>,
     pub properties_modal: Option<PropertiesInfo>,
     pub show_desktop_icons: bool,
     pub desktop_icons: Vec<DesktopIcon>,
@@ -130,7 +126,7 @@ pub struct OverlaysState {
 }
 
 #[derive(Debug, Clone)]
-enum OverlayClick {
+pub enum OverlayClick {
     DismissToast(usize),
     ClearNotifications,
     SelectClipboard(usize),
@@ -171,10 +167,6 @@ enum OverlayClick {
     IconCtxDelete(usize),
     ContextNewFolder,
     ContextOpenTerminal,
-    ContextReloadWallpaper,
-    ContextToggleIcons,
-    ContextDisplaySettings,
-    ContextOkaySettings,
 }
 
 impl Default for OverlaysState {
@@ -208,9 +200,6 @@ impl Default for OverlaysState {
             screenshot_selecting: false,
             screenshot_start: None,
             screenshot_current: None,
-            context_menu_pos: None,
-            icon_context_menu: None,
-            window_context_menu: None,
             properties_modal: None,
             show_desktop_icons: true,
             desktop_icons: Vec::new(),
@@ -422,7 +411,7 @@ impl OverlaysState {
                 label: "Terminal".to_string(),
                 icon_name: Some("utilities-terminal".to_string()),
                 kind: crate::icons::VectorIconKind::Terminal,
-                exec_cmd: Some("foot".to_string()),
+                exec_cmd: Some(crate::panel::OKAY_TERM.to_string()),
                 grid_col: 0,
                 grid_row: 1,
                 action: DesktopIconAction::OpenTerminal,
@@ -623,8 +612,6 @@ pub fn begin_area_screenshot(state: &mut OkayState) {
     state.overlays.screenshot_selecting = true;
     state.overlays.screenshot_start = None;
     state.overlays.screenshot_current = None;
-    state.overlays.context_menu_pos = None;
-    state.overlays.icon_context_menu = None;
 }
 
 /// Handles right-click on the desktop background or on a desktop icon.
@@ -638,28 +625,25 @@ pub fn handle_desktop_right_click(state: &mut OkayState, pos: Point<f64, Logical
     let px = pos.x.round() as i32;
     let py = pos.y.round() as i32;
 
-    // Check if right-click landed on a desktop icon
-    for (rect, action) in state.overlays.hit_regions.iter().rev() {
-        if let OverlayClick::DesktopIconClick(idx) = action {
-            if rect_contains(*rect, px, py) {
-                state.overlays.context_menu_pos = None;
-                state.overlays.selected_icons.clear();
-                state.overlays.selected_icons.push(*idx);
-                state.overlays.icon_context_menu = Some((Point::from((px, py)), *idx));
-                return true;
-            }
+    // Right-click on a desktop icon -> file menu, otherwise the desktop menu.
+    let icon_hit = state.overlays.hit_regions.iter().rev().find_map(|(rect, action)| match action {
+        OverlayClick::DesktopIconClick(idx) if rect_contains(*rect, px, py) => Some(*idx),
+        _ => None,
+    });
+    if let Some(idx) = icon_hit {
+        if !state.overlays.selected_icons.contains(&idx) {
+            state.overlays.selected_icons.clear();
+            state.overlays.selected_icons.push(idx);
         }
+        crate::context_menu::open_icon_menu(state, Point::from((px, py)), idx);
+        return true;
     }
-
-    state.overlays.icon_context_menu = None;
-    state.overlays.context_menu_pos = Some(Point::from((px, py)));
+    crate::context_menu::open_desktop_menu(state, Point::from((px, py)));
     true
 }
 
 /// Starts a desktop rubber-band drag selection on empty desktop space.
 pub fn start_desktop_rubberband(state: &mut OkayState, pos: Point<f64, Logical>) {
-    state.overlays.context_menu_pos = None;
-    state.overlays.icon_context_menu = None;
     state.overlays.selected_icons.clear();
     state.overlays.rubberband_start = Some(pos);
     state.overlays.rubberband_current = Some(pos);
@@ -909,7 +893,7 @@ fn launch_desktop_icon(state: &mut OkayState, icon: &DesktopIcon) {
             );
         }
         DesktopIconAction::OpenTerminal => {
-            crate::panel::spawn_terminal(&state.socket_name);
+            crate::panel::spawn_terminal(&state.panel.default_terminal, &state.socket_name);
         }
         DesktopIconAction::OpenSettings => {
             state.settings.open = true;
@@ -935,6 +919,410 @@ fn launch_desktop_icon(state: &mut OkayState, icon: &DesktopIcon) {
             }
         }
     }
+}
+
+/// Executes an overlay hit action (also used by context menu entries). Returns `false` when
+/// the action declined the click (e.g. a desktop icon covered by a window).
+pub fn run_overlay_action(state: &mut OkayState, action: OverlayClick, pos: Point<f64, Logical>) -> bool {
+    match action {
+        OverlayClick::DismissToast(idx) => {
+            if idx < state.overlays.notifications.len() {
+                state.overlays.notifications.remove(idx);
+            }
+        }
+        OverlayClick::ClearNotifications => {
+            state.overlays.history.clear();
+            state.overlays.notifications.clear();
+        }
+        OverlayClick::SelectClipboard(idx) => {
+            if let Some(text) = state.overlays.clipboard_items.get(idx).cloned() {
+                state.overlays.push_clipboard_text(text.clone());
+                state.set_compositor_clipboard(text);
+                state
+                    .overlays
+                    .push_notification("Clipboard", "Copied selected entry to clipboard");
+            }
+            state.overlays.clipboard_open = false;
+        }
+        OverlayClick::DeleteClipboard(idx) => {
+            if idx < state.overlays.clipboard_items.len() {
+                state.overlays.clipboard_items.remove(idx);
+            }
+        }
+        OverlayClick::ClearClipboard => {
+            state.overlays.clipboard_items.clear();
+            state.overlays.clipboard_search.clear();
+        }
+        OverlayClick::KillProcess(pid) => {
+            crate::worker::dispatch(crate::worker::WorkerRequest::KillProcess { pid });
+            state.overlays.show_osd("Process Killed", &format!("SIGTERM -> PID {}", pid), None);
+        }
+        OverlayClick::CloseSysMon => {
+            state.overlays.sysmon_popup_open = false;
+        }
+        OverlayClick::CloseCalendar => {
+            state.overlays.calendar_open = false;
+        }
+        OverlayClick::CalPrevMonth => {
+            state.overlays.cal_month_offset = state.overlays.cal_month_offset.saturating_sub(1);
+        }
+        OverlayClick::CalNextMonth => {
+            state.overlays.cal_month_offset = state.overlays.cal_month_offset.saturating_add(1);
+        }
+        OverlayClick::CalToday => {
+            state.overlays.cal_month_offset = 0;
+        }
+        OverlayClick::CloseProperties => {
+            state.overlays.properties_modal = None;
+        }
+        OverlayClick::ControlToggleWifi => {
+            let is_on = !state.settings.wifi_status.to_lowercase().contains("off");
+            let flag = if is_on { "off" } else { "on" };
+            state.settings.wifi_status = if is_on { "Off".to_string() } else { "On".to_string() };
+            crate::worker::dispatch(crate::worker::WorkerRequest::RunCommand {
+                program: "nmcli".to_string(),
+                args: vec!["radio".into(), "wifi".into(), flag.into()],
+            });
+        }
+        OverlayClick::ControlToggleBt => {
+            state.settings.bt_powered = !state.settings.bt_powered;
+            let flag = if state.settings.bt_powered { "on" } else { "off" };
+            crate::worker::dispatch(crate::worker::WorkerRequest::ToggleBluetoothPower {
+                enable: state.settings.bt_powered,
+            });
+            state.settings.bt_status = format!("Bluetooth {}", flag);
+        }
+        OverlayClick::ControlToggleAdShield => {
+            let next = state.adshield.toggle();
+            state.panel.adshield_enabled = next;
+            state.panel.save_full_config(
+                state.pointer_sensitivity,
+                state.natural_scroll,
+                state.animations.enabled,
+                state.animations.speed,
+                state.animations.minimize_effect,
+                &state.settings.xkb_layout,
+            );
+        }
+        OverlayClick::ControlExpandWifi => {
+            state.overlays.cc_wifi_expanded = !state.overlays.cc_wifi_expanded;
+            if state.overlays.cc_wifi_expanded {
+                state.overlays.cc_bt_expanded = false;
+                state.settings.refresh_wifi(true);
+            }
+        }
+        OverlayClick::ControlExpandBt => {
+            state.overlays.cc_bt_expanded = !state.overlays.cc_bt_expanded;
+            if state.overlays.cc_bt_expanded {
+                state.overlays.cc_wifi_expanded = false;
+                state.settings.refresh_bluetooth();
+            }
+        }
+        OverlayClick::ControlConnectWifi(idx) => {
+            if let Some(net) = state.settings.wifi_networks.get(idx).cloned() {
+                if net.in_use {
+                    crate::worker::dispatch(crate::worker::WorkerRequest::DisconnectWifi {
+                        ssid: net.ssid.clone(),
+                    });
+                    state.settings.wifi_status = format!("Disconnecting {}...", net.ssid);
+                } else {
+                    crate::worker::dispatch(crate::worker::WorkerRequest::ConnectWifi {
+                        ssid: net.ssid.clone(),
+                        password: None,
+                    });
+                    state.settings.wifi_status = format!("Connecting to {}...", net.ssid);
+                }
+            }
+        }
+        OverlayClick::ControlConnectBt(idx) => {
+            if let Some(dev) = state.settings.bt_devices.get_mut(idx) {
+                let connect = !dev.connected;
+                crate::worker::dispatch(crate::worker::WorkerRequest::ToggleBluetoothDevice {
+                    mac: dev.mac.clone(),
+                    connect,
+                });
+                dev.connected = connect;
+                state.settings.bt_status = if connect {
+                    format!("Connecting {}...", dev.name)
+                } else {
+                    format!("Disconnecting {}...", dev.name)
+                };
+            }
+        }
+        OverlayClick::ControlToggleTiling => {
+            state.toggle_tiling();
+        }
+        OverlayClick::ControlCycleMinimize => {
+            state.animations.minimize_effect = state.animations.minimize_effect.next();
+            state.panel.save_full_config(
+                state.pointer_sensitivity,
+                state.natural_scroll,
+                state.animations.enabled,
+                state.animations.speed,
+                state.animations.minimize_effect,
+                &state.settings.xkb_layout,
+            );
+        }
+        OverlayClick::ControlToggleLightMode => {
+            state.panel.light_mode = !state.panel.light_mode;
+            state.blur_dirty = true;
+            state.panel.save_full_config(
+                state.pointer_sensitivity,
+                state.natural_scroll,
+                state.animations.enabled,
+                state.animations.speed,
+                state.animations.minimize_effect,
+                &state.settings.xkb_layout,
+            );
+        }
+        OverlayClick::ControlOpenSettings => {
+            state.overlays.control_center_open = false;
+            state.settings.open = true;
+            state.settings.refresh_system_info();
+        }
+        OverlayClick::OverviewFocus(win_id) => {
+            state.overlays.overview_open = false;
+            let target = state
+                .space
+                .elements()
+                .find(|w| {
+                    w.toplevel()
+                        .map(|t| t.wl_surface().id() == win_id)
+                        .unwrap_or(false)
+                })
+                .cloned();
+            if let Some(win) = target {
+                if state.workspaces.is_minimized(&win) {
+                    state.toggle_minimize_window(&win);
+                } else {
+                    state.focus_window(&win);
+                }
+            }
+        }
+        OverlayClick::OverviewClose(win_id) => {
+            let target = state
+                .space
+                .elements()
+                .find(|w| {
+                    w.toplevel()
+                        .map(|t| t.wl_surface().id() == win_id)
+                        .unwrap_or(false)
+                })
+                .cloned();
+            if let Some(win) = target {
+                if let Some(t) = win.toplevel() {
+                    t.send_close();
+                }
+            }
+        }
+        OverlayClick::OverviewDismiss => {
+            state.overlays.overview_open = false;
+        }
+        OverlayClick::WinCtxMinimize(win_id) => {
+            if let Some(win) = find_window_by_id(state, &win_id) {
+                state.toggle_minimize_window(&win);
+            }
+        }
+        OverlayClick::WinCtxMaximize(win_id) => {
+            if let Some(win) = find_window_by_id(state, &win_id) {
+                state.toggle_maximize_window(&win);
+            }
+        }
+        OverlayClick::WinCtxPin(win_id) => {
+            if let Some(win) = find_window_by_id(state, &win_id) {
+                if !state.workspaces.always_on_top.remove(&win_id) {
+                    state.workspaces.always_on_top.insert(win_id);
+                    state.space.raise_element(&win, true);
+                }
+            }
+        }
+        OverlayClick::WinCtxCenter(win_id) => {
+            if let Some(win) = find_window_by_id(state, &win_id) {
+                state.focus_window(&win);
+                state.center_focused_window();
+            }
+        }
+        OverlayClick::WinCtxNextWs(win_id) => {
+            let cur = state.workspaces.window_workspace(&win_id);
+            let next_ws = if cur >= state.workspaces.count { 1 } else { cur + 1 };
+            state.workspaces.assign_window(win_id, next_ws);
+            state.retile_workspace();
+            state.refocus_topmost_visible();
+            state
+                .overlays
+                .show_osd("Moved Window", &format!("Workspace {}", next_ws), None);
+        }
+        OverlayClick::WinCtxClose(win_id) => {
+            if let Some(win) = find_window_by_id(state, &win_id) {
+                if let Some(t) = win.toplevel() {
+                    t.send_close();
+                }
+            }
+        }
+        OverlayClick::DesktopIconClick(idx) => {
+            // Only interact with desktop icons if no window covers this point
+            if state.window_under(pos).is_some() {
+                return false;
+            }
+            if !state.overlays.selected_icons.contains(&idx) {
+                state.overlays.selected_icons.clear();
+                state.overlays.selected_icons.push(idx);
+            }
+            state.overlays.dragging_icon = Some(idx);
+            state.overlays.drag_anchor_pointer = Some(pos);
+            state.overlays.drag_offset = Point::from((0, 0));
+
+            let now = std::time::Instant::now();
+            let is_double_click = state
+                .overlays
+                .last_icon_click
+                .map(|(last_idx, last_t)| {
+                    last_idx == idx && now.duration_since(last_t).as_millis() <= 420
+                })
+                .unwrap_or(false);
+
+            if is_double_click {
+                state.overlays.last_icon_click = None;
+                if let Some(icon) = state.overlays.desktop_icons.get(idx).cloned() {
+                    launch_desktop_icon(state, &icon);
+                }
+            } else {
+                state.overlays.last_icon_click = Some((idx, now));
+            }
+        }
+        OverlayClick::IconCtxOpen(idx) => {
+            if let Some(icon) = state.overlays.desktop_icons.get(idx).cloned() {
+                launch_desktop_icon(state, &icon);
+            }
+        }
+        OverlayClick::IconCtxRename(idx) => {
+            state.overlays.begin_renaming_icon(idx);
+        }
+        OverlayClick::IconCtxPin(idx) => {
+            if let Some(icon) = state.overlays.desktop_icons.get(idx).cloned() {
+                let exec = match &icon.action {
+                    DesktopIconAction::OpenHome => {
+                        crate::panel::file_manager_program(&state.panel.default_file_manager)
+                    }
+                    DesktopIconAction::OpenTerminal => crate::panel::terminal_program(&state.panel.default_terminal),
+                    DesktopIconAction::OpenSettings => "okay-settings".to_string(),
+                    DesktopIconAction::TakeScreenshot => "grim".to_string(),
+                    DesktopIconAction::OpenPath(p) => icon
+                        .exec_cmd
+                        .clone()
+                        .unwrap_or_else(|| {
+                            if p.is_dir() {
+                                let fm = crate::panel::file_manager_program(&state.panel.default_file_manager);
+                                format!("{fm} '{}'", p.display())
+                            } else {
+                                format!("xdg-open '{}'", p.display())
+                            }
+                        }),
+                };
+                if !state.panel.custom_pinned.iter().any(|p| p.name == icon.label) {
+                    state.panel.custom_pinned.push(crate::panel::DesktopAppEntry {
+                        name: icon.label.clone(),
+                        exec,
+                        icon_name: icon.icon_name.clone(),
+                        category: "Pinned".to_string(),
+                    });
+                    state.panel.save_full_config(
+                        state.pointer_sensitivity,
+                        state.natural_scroll,
+                        state.animations.enabled,
+                        state.animations.speed,
+                        state.animations.minimize_effect,
+                        &state.settings.xkb_layout,
+                    );
+                }
+                state.overlays.push_notification(
+                    "Pinned to Dock",
+                    format!("Added '{}' to your Dock", icon.label),
+                );
+            }
+        }
+        OverlayClick::IconCtxProperties(idx) => {
+            if let Some(icon) = state.overlays.desktop_icons.get(idx).cloned() {
+                let (kind_label, path, size_label) = match &icon.action {
+                    DesktopIconAction::OpenPath(p) => {
+                        let meta = fs::metadata(p).ok();
+                        let is_dir = p.is_dir();
+                        let k = if is_dir {
+                            "Folder (Directory)".to_string()
+                        } else if p.extension().and_then(|e| e.to_str()) == Some("desktop") {
+                            "Desktop Application Entry".to_string()
+                        } else {
+                            "File".to_string()
+                        };
+                        let sz = if is_dir {
+                            let count = fs::read_dir(p).map(|rd| rd.count()).unwrap_or(0);
+                            format!("{} items inside", count)
+                        } else if let Some(m) = meta {
+                            let b = m.len();
+                            if b >= 1024 * 1024 {
+                                format!("{:.2} MiB ({} bytes)", b as f64 / (1024.0 * 1024.0), b)
+                            } else if b >= 1024 {
+                                format!("{:.1} KiB ({} bytes)", b as f64 / 1024.0, b)
+                            } else {
+                                format!("{} bytes", b)
+                            }
+                        } else {
+                            "Unknown".to_string()
+                        };
+                        (k, p.to_string_lossy().into_owned(), sz)
+                    }
+                    _ => (
+                        "Built-in System Shortcut".to_string(),
+                        "OKay DE Virtual Desktop".to_string(),
+                        "Built-in".to_string(),
+                    ),
+                };
+                state.overlays.properties_modal = Some(PropertiesInfo {
+                    name: icon.label,
+                    kind_label,
+                    path,
+                    size_label,
+                });
+            }
+        }
+        OverlayClick::IconCtxDelete(idx) => {
+            if let Some(icon) = state.overlays.desktop_icons.get(idx).cloned() {
+                match &icon.action {
+                    DesktopIconAction::OpenPath(p) => {
+                        match move_to_trash(p) {
+                            Ok(()) => {
+                                state.overlays.selected_icons.clear();
+                                state.overlays.refresh_desktop_icons();
+                                state
+                                    .overlays
+                                    .push_notification("Moved to Trash", format!("Removed '{}'", icon.label));
+                            }
+                            Err(e) => {
+                                tracing::warn!(path = %p.display(), error = %e, "Failed to move desktop item to Trash");
+                                state.overlays.push_notification(
+                                    "Couldn't Move to Trash",
+                                    format!("'{}': {e}", icon.label),
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        state.overlays.push_notification(
+                            "System Shortcut",
+                            "Built-in desktop shortcuts cannot be deleted",
+                        );
+                    }
+                }
+            }
+        }
+        OverlayClick::ContextNewFolder => {
+            state.overlays.begin_creating_folder();
+        }
+        OverlayClick::ContextOpenTerminal => {
+            crate::panel::spawn_terminal(&state.panel.default_terminal, &state.socket_name);
+        }
+    }
+    true
 }
 
 /// Handles left-click on any active overlay (context menu, notifications, calendar, clipboard, desktop icons).
@@ -990,453 +1378,10 @@ pub fn handle_overlays_click(state: &mut OkayState, pos: Point<f64, Logical>) ->
     }
 
     if let Some(action) = matched {
-        match action {
-            OverlayClick::DismissToast(idx) => {
-                if idx < state.overlays.notifications.len() {
-                    state.overlays.notifications.remove(idx);
-                }
-            }
-            OverlayClick::ClearNotifications => {
-                state.overlays.history.clear();
-                state.overlays.notifications.clear();
-            }
-            OverlayClick::SelectClipboard(idx) => {
-                if let Some(text) = state.overlays.clipboard_items.get(idx).cloned() {
-                    state.overlays.push_clipboard_text(text.clone());
-                    state.set_compositor_clipboard(text);
-                    state
-                        .overlays
-                        .push_notification("Clipboard", "Copied selected entry to clipboard");
-                }
-                state.overlays.clipboard_open = false;
-            }
-            OverlayClick::DeleteClipboard(idx) => {
-                if idx < state.overlays.clipboard_items.len() {
-                    state.overlays.clipboard_items.remove(idx);
-                }
-            }
-            OverlayClick::ClearClipboard => {
-                state.overlays.clipboard_items.clear();
-                state.overlays.clipboard_search.clear();
-            }
-            OverlayClick::KillProcess(pid) => {
-                crate::worker::dispatch(crate::worker::WorkerRequest::KillProcess { pid });
-                state.overlays.show_osd("Process Killed", &format!("SIGTERM -> PID {}", pid), None);
-            }
-            OverlayClick::CloseSysMon => {
-                state.overlays.sysmon_popup_open = false;
-            }
-            OverlayClick::CloseCalendar => {
-                state.overlays.calendar_open = false;
-            }
-            OverlayClick::CalPrevMonth => {
-                state.overlays.cal_month_offset = state.overlays.cal_month_offset.saturating_sub(1);
-            }
-            OverlayClick::CalNextMonth => {
-                state.overlays.cal_month_offset = state.overlays.cal_month_offset.saturating_add(1);
-            }
-            OverlayClick::CalToday => {
-                state.overlays.cal_month_offset = 0;
-            }
-            OverlayClick::CloseProperties => {
-                state.overlays.properties_modal = None;
-            }
-            OverlayClick::ControlToggleWifi => {
-                let is_on = !state.settings.wifi_status.to_lowercase().contains("off");
-                let flag = if is_on { "off" } else { "on" };
-                state.settings.wifi_status = if is_on { "Off".to_string() } else { "On".to_string() };
-                crate::worker::dispatch(crate::worker::WorkerRequest::RunCommand {
-                    program: "nmcli".to_string(),
-                    args: vec!["radio".into(), "wifi".into(), flag.into()],
-                });
-            }
-            OverlayClick::ControlToggleBt => {
-                state.settings.bt_powered = !state.settings.bt_powered;
-                let flag = if state.settings.bt_powered { "on" } else { "off" };
-                crate::worker::dispatch(crate::worker::WorkerRequest::ToggleBluetoothPower {
-                    enable: state.settings.bt_powered,
-                });
-                state.settings.bt_status = format!("Bluetooth {}", flag);
-            }
-            OverlayClick::ControlToggleAdShield => {
-                let next = state.adshield.toggle();
-                state.panel.adshield_enabled = next;
-                state.panel.save_full_config(
-                    state.pointer_sensitivity,
-                    state.natural_scroll,
-                    state.animations.enabled,
-                    state.animations.speed,
-                    state.animations.minimize_effect,
-                    &state.settings.xkb_layout,
-                );
-            }
-            OverlayClick::ControlExpandWifi => {
-                state.overlays.cc_wifi_expanded = !state.overlays.cc_wifi_expanded;
-                if state.overlays.cc_wifi_expanded {
-                    state.overlays.cc_bt_expanded = false;
-                    state.settings.refresh_wifi(true);
-                }
-            }
-            OverlayClick::ControlExpandBt => {
-                state.overlays.cc_bt_expanded = !state.overlays.cc_bt_expanded;
-                if state.overlays.cc_bt_expanded {
-                    state.overlays.cc_wifi_expanded = false;
-                    state.settings.refresh_bluetooth();
-                }
-            }
-            OverlayClick::ControlConnectWifi(idx) => {
-                if let Some(net) = state.settings.wifi_networks.get(idx).cloned() {
-                    if net.in_use {
-                        crate::worker::dispatch(crate::worker::WorkerRequest::DisconnectWifi {
-                            ssid: net.ssid.clone(),
-                        });
-                        state.settings.wifi_status = format!("Disconnecting {}...", net.ssid);
-                    } else {
-                        crate::worker::dispatch(crate::worker::WorkerRequest::ConnectWifi {
-                            ssid: net.ssid.clone(),
-                            password: None,
-                        });
-                        state.settings.wifi_status = format!("Connecting to {}...", net.ssid);
-                    }
-                }
-            }
-            OverlayClick::ControlConnectBt(idx) => {
-                if let Some(dev) = state.settings.bt_devices.get_mut(idx) {
-                    let connect = !dev.connected;
-                    crate::worker::dispatch(crate::worker::WorkerRequest::ToggleBluetoothDevice {
-                        mac: dev.mac.clone(),
-                        connect,
-                    });
-                    dev.connected = connect;
-                    state.settings.bt_status = if connect {
-                        format!("Connecting {}...", dev.name)
-                    } else {
-                        format!("Disconnecting {}...", dev.name)
-                    };
-                }
-            }
-            OverlayClick::ControlToggleTiling => {
-                state.toggle_tiling();
-            }
-            OverlayClick::ControlCycleMinimize => {
-                state.animations.minimize_effect = state.animations.minimize_effect.next();
-                state.panel.save_full_config(
-                    state.pointer_sensitivity,
-                    state.natural_scroll,
-                    state.animations.enabled,
-                    state.animations.speed,
-                    state.animations.minimize_effect,
-                    &state.settings.xkb_layout,
-                );
-            }
-            OverlayClick::ControlToggleLightMode => {
-                state.panel.light_mode = !state.panel.light_mode;
-                state.blur_dirty = true;
-                state.panel.save_full_config(
-                    state.pointer_sensitivity,
-                    state.natural_scroll,
-                    state.animations.enabled,
-                    state.animations.speed,
-                    state.animations.minimize_effect,
-                    &state.settings.xkb_layout,
-                );
-            }
-            OverlayClick::ControlOpenSettings => {
-                state.overlays.control_center_open = false;
-                state.settings.open = true;
-                state.settings.refresh_system_info();
-            }
-            OverlayClick::OverviewFocus(win_id) => {
-                state.overlays.overview_open = false;
-                let target = state
-                    .space
-                    .elements()
-                    .find(|w| {
-                        w.toplevel()
-                            .map(|t| t.wl_surface().id() == win_id)
-                            .unwrap_or(false)
-                    })
-                    .cloned();
-                if let Some(win) = target {
-                    if state.workspaces.is_minimized(&win) {
-                        state.toggle_minimize_window(&win);
-                    } else {
-                        state.focus_window(&win);
-                    }
-                }
-            }
-            OverlayClick::OverviewClose(win_id) => {
-                let target = state
-                    .space
-                    .elements()
-                    .find(|w| {
-                        w.toplevel()
-                            .map(|t| t.wl_surface().id() == win_id)
-                            .unwrap_or(false)
-                    })
-                    .cloned();
-                if let Some(win) = target {
-                    if let Some(t) = win.toplevel() {
-                        t.send_close();
-                    }
-                }
-            }
-            OverlayClick::OverviewDismiss => {
-                state.overlays.overview_open = false;
-            }
-            OverlayClick::WinCtxMinimize(win_id) => {
-                state.overlays.window_context_menu = None;
-                if let Some(win) = find_window_by_id(state, &win_id) {
-                    state.toggle_minimize_window(&win);
-                }
-            }
-            OverlayClick::WinCtxMaximize(win_id) => {
-                state.overlays.window_context_menu = None;
-                if let Some(win) = find_window_by_id(state, &win_id) {
-                    state.toggle_maximize_window(&win);
-                }
-            }
-            OverlayClick::WinCtxPin(win_id) => {
-                state.overlays.window_context_menu = None;
-                if let Some(win) = find_window_by_id(state, &win_id) {
-                    if !state.workspaces.always_on_top.remove(&win_id) {
-                        state.workspaces.always_on_top.insert(win_id);
-                        state.space.raise_element(&win, true);
-                    }
-                }
-            }
-            OverlayClick::WinCtxCenter(win_id) => {
-                state.overlays.window_context_menu = None;
-                if let Some(win) = find_window_by_id(state, &win_id) {
-                    state.focus_window(&win);
-                    state.center_focused_window();
-                }
-            }
-            OverlayClick::WinCtxNextWs(win_id) => {
-                state.overlays.window_context_menu = None;
-                let cur = state.workspaces.window_workspace(&win_id);
-                let next_ws = if cur >= state.workspaces.count { 1 } else { cur + 1 };
-                state.workspaces.assign_window(win_id, next_ws);
-                state.retile_workspace();
-                state.refocus_topmost_visible();
-                state
-                    .overlays
-                    .show_osd("Moved Window", &format!("Workspace {}", next_ws), None);
-            }
-            OverlayClick::WinCtxClose(win_id) => {
-                state.overlays.window_context_menu = None;
-                if let Some(win) = find_window_by_id(state, &win_id) {
-                    if let Some(t) = win.toplevel() {
-                        t.send_close();
-                    }
-                }
-            }
-            OverlayClick::DesktopIconClick(idx) => {
-                // Only interact with desktop icons if no window covers this point
-                if state.window_under(pos).is_some() {
-                    return false;
-                }
-                state.overlays.context_menu_pos = None;
-                state.overlays.icon_context_menu = None;
-                if !state.overlays.selected_icons.contains(&idx) {
-                    state.overlays.selected_icons.clear();
-                    state.overlays.selected_icons.push(idx);
-                }
-                state.overlays.dragging_icon = Some(idx);
-                state.overlays.drag_anchor_pointer = Some(pos);
-                state.overlays.drag_offset = Point::from((0, 0));
-
-                let now = std::time::Instant::now();
-                let is_double_click = state
-                    .overlays
-                    .last_icon_click
-                    .map(|(last_idx, last_t)| {
-                        last_idx == idx && now.duration_since(last_t).as_millis() <= 420
-                    })
-                    .unwrap_or(false);
-
-                if is_double_click {
-                    state.overlays.last_icon_click = None;
-                    if let Some(icon) = state.overlays.desktop_icons.get(idx).cloned() {
-                        launch_desktop_icon(state, &icon);
-                    }
-                } else {
-                    state.overlays.last_icon_click = Some((idx, now));
-                }
-            }
-            OverlayClick::IconCtxOpen(idx) => {
-                state.overlays.icon_context_menu = None;
-                if let Some(icon) = state.overlays.desktop_icons.get(idx).cloned() {
-                    launch_desktop_icon(state, &icon);
-                }
-            }
-            OverlayClick::IconCtxRename(idx) => {
-                state.overlays.icon_context_menu = None;
-                state.overlays.begin_renaming_icon(idx);
-            }
-            OverlayClick::IconCtxPin(idx) => {
-                state.overlays.icon_context_menu = None;
-                if let Some(icon) = state.overlays.desktop_icons.get(idx).cloned() {
-                    let exec = match &icon.action {
-                        DesktopIconAction::OpenHome => {
-                            crate::panel::file_manager_program(&state.panel.default_file_manager)
-                        }
-                        DesktopIconAction::OpenTerminal => "foot".to_string(),
-                        DesktopIconAction::OpenSettings => "okay-settings".to_string(),
-                        DesktopIconAction::TakeScreenshot => "grim".to_string(),
-                        DesktopIconAction::OpenPath(p) => icon
-                            .exec_cmd
-                            .clone()
-                            .unwrap_or_else(|| {
-                                if p.is_dir() {
-                                    let fm = crate::panel::file_manager_program(&state.panel.default_file_manager);
-                                    format!("{fm} '{}'", p.display())
-                                } else {
-                                    format!("xdg-open '{}'", p.display())
-                                }
-                            }),
-                    };
-                    if !state.panel.custom_pinned.iter().any(|p| p.name == icon.label) {
-                        state.panel.custom_pinned.push(crate::panel::DesktopAppEntry {
-                            name: icon.label.clone(),
-                            exec,
-                            icon_name: icon.icon_name.clone(),
-                            category: "Pinned".to_string(),
-                        });
-                        state.panel.save_full_config(
-                            state.pointer_sensitivity,
-                            state.natural_scroll,
-                            state.animations.enabled,
-                            state.animations.speed,
-                            state.animations.minimize_effect,
-                            &state.settings.xkb_layout,
-                        );
-                    }
-                    state.overlays.push_notification(
-                        "Pinned to Dock",
-                        format!("Added '{}' to your Dock", icon.label),
-                    );
-                }
-            }
-            OverlayClick::IconCtxProperties(idx) => {
-                state.overlays.icon_context_menu = None;
-                if let Some(icon) = state.overlays.desktop_icons.get(idx).cloned() {
-                    let (kind_label, path, size_label) = match &icon.action {
-                        DesktopIconAction::OpenPath(p) => {
-                            let meta = fs::metadata(p).ok();
-                            let is_dir = p.is_dir();
-                            let k = if is_dir {
-                                "Folder (Directory)".to_string()
-                            } else if p.extension().and_then(|e| e.to_str()) == Some("desktop") {
-                                "Desktop Application Entry".to_string()
-                            } else {
-                                "File".to_string()
-                            };
-                            let sz = if is_dir {
-                                let count = fs::read_dir(p).map(|rd| rd.count()).unwrap_or(0);
-                                format!("{} items inside", count)
-                            } else if let Some(m) = meta {
-                                let b = m.len();
-                                if b >= 1024 * 1024 {
-                                    format!("{:.2} MiB ({} bytes)", b as f64 / (1024.0 * 1024.0), b)
-                                } else if b >= 1024 {
-                                    format!("{:.1} KiB ({} bytes)", b as f64 / 1024.0, b)
-                                } else {
-                                    format!("{} bytes", b)
-                                }
-                            } else {
-                                "Unknown".to_string()
-                            };
-                            (k, p.to_string_lossy().into_owned(), sz)
-                        }
-                        _ => (
-                            "Built-in System Shortcut".to_string(),
-                            "OKay DE Virtual Desktop".to_string(),
-                            "Built-in".to_string(),
-                        ),
-                    };
-                    state.overlays.properties_modal = Some(PropertiesInfo {
-                        name: icon.label,
-                        kind_label,
-                        path,
-                        size_label,
-                    });
-                }
-            }
-            OverlayClick::IconCtxDelete(idx) => {
-                state.overlays.icon_context_menu = None;
-                if let Some(icon) = state.overlays.desktop_icons.get(idx).cloned() {
-                    match &icon.action {
-                        DesktopIconAction::OpenPath(p) => {
-                            match move_to_trash(p) {
-                                Ok(()) => {
-                                    state.overlays.selected_icons.clear();
-                                    state.overlays.refresh_desktop_icons();
-                                    state
-                                        .overlays
-                                        .push_notification("Moved to Trash", format!("Removed '{}'", icon.label));
-                                }
-                                Err(e) => {
-                                    tracing::warn!(path = %p.display(), error = %e, "Failed to move desktop item to Trash");
-                                    state.overlays.push_notification(
-                                        "Couldn't Move to Trash",
-                                        format!("'{}': {e}", icon.label),
-                                    );
-                                }
-                            }
-                        }
-                        _ => {
-                            state.overlays.push_notification(
-                                "System Shortcut",
-                                "Built-in desktop shortcuts cannot be deleted",
-                            );
-                        }
-                    }
-                }
-            }
-            OverlayClick::ContextNewFolder => {
-                state.overlays.context_menu_pos = None;
-                state.overlays.begin_creating_folder();
-            }
-            OverlayClick::ContextOpenTerminal => {
-                state.overlays.context_menu_pos = None;
-                crate::panel::spawn_terminal(&state.socket_name);
-            }
-            OverlayClick::ContextReloadWallpaper => {
-                state.overlays.context_menu_pos = None;
-                state.desktop.reload();
-                state
-                    .overlays
-                    .push_notification("Wallpaper", "Reloaded desktop wallpaper");
-            }
-            OverlayClick::ContextToggleIcons => {
-                state.overlays.context_menu_pos = None;
-                state.overlays.show_desktop_icons = !state.overlays.show_desktop_icons;
-            }
-            OverlayClick::ContextDisplaySettings => {
-                state.overlays.context_menu_pos = None;
-                state.settings.open = true;
-                state.settings.active_tab = SettingsTab::Displays;
-                state.settings.refresh_system_info();
-            }
-            OverlayClick::ContextOkaySettings => {
-                state.overlays.context_menu_pos = None;
-                state.settings.open = true;
-                state.settings.active_tab = SettingsTab::Appearance;
-                state.settings.refresh_system_info();
-            }
-        }
-        return true;
+        return run_overlay_action(state, action, pos);
     }
 
-    if state.overlays.context_menu_pos.is_some()
-        || state.overlays.icon_context_menu.is_some()
-        || state.overlays.window_context_menu.is_some()
-        || state.overlays.properties_modal.is_some()
-    {
-        state.overlays.context_menu_pos = None;
-        state.overlays.icon_context_menu = None;
-        state.overlays.window_context_menu = None;
+    if state.overlays.properties_modal.is_some() {
         state.overlays.properties_modal = None;
         return true;
     }
@@ -1737,246 +1682,6 @@ pub fn render_top_overlays(
         }
     }
 
-    // 2. Right-Click Desktop Context Menu (Polished M3 Expressive Dark Glass)
-    if let Some(menu_pos) = state.overlays.context_menu_pos {
-        let mw = 288;
-        let mh = 258;
-        let mx = (menu_pos.x - output_geo.loc.x).clamp(8, (output_geo.size.w - mw - 8).max(8));
-        let my = (menu_pos.y - output_geo.loc.y).clamp(8, (output_geo.size.h - mh - 8).max(8));
-
-        let mut canvas = Canvas::new(mw, mh);
-        canvas.fill_frosted_backdrop_panel(0, 0, mw, mh, 18);
-
-        // Label, optional shortcut hint, action, draw_separator_after
-        let items: [(&str, &str, OverlayClick, bool); 6] = [
-            ("New Folder", "", OverlayClick::ContextNewFolder, false),
-            ("Open in Terminal", "Super+Return", OverlayClick::ContextOpenTerminal, true),
-            ("Reload Wallpaper", "", OverlayClick::ContextReloadWallpaper, false),
-            ("Show Desktop Icons", "", OverlayClick::ContextToggleIcons, true),
-            ("Display Settings", "", OverlayClick::ContextDisplaySettings, false),
-            ("System Settings…", "Super+I", OverlayClick::ContextOkaySettings, false),
-        ];
-
-        let mut iy = 12;
-        for (label, hint, act, sep_after) in items {
-            let row_rect = Rectangle::new(
-                (output_geo.loc.x + mx + 10, output_geo.loc.y + my + iy).into(),
-                (mw - 20, 34).into(),
-            );
-            let hovered = rect_contains(
-                row_rect,
-                state.pointer_location.x.round() as i32,
-                state.pointer_location.y.round() as i32,
-            );
-            if hovered {
-                canvas.fill_rounded_rect_aa(10, iy, mw - 20, 34, 9, [accent[0], accent[1], accent[2], 225]);
-            }
-            let fg = if hovered {
-                contrast_fg(accent)
-            } else {
-                fg_prim
-            };
-            let hint_fg = if hovered {
-                contrast_fg(accent)
-            } else {
-                fg_sec
-            };
-            canvas.draw_text_px(20, iy + 9, label, 13.0, fg);
-            if !hint.is_empty() {
-                let hw = canvas.measure_text_px(hint, 11.0);
-                canvas.draw_text_px(mw - 20 - hw, iy + 10, hint, 11.0, hint_fg);
-            }
-            state.overlays.hit_regions.push((row_rect, act));
-            iy += 36;
-            if sep_after {
-                canvas.fill_rect_blend(16, iy + 4, mw - 32, 1, pal.divider());
-                iy += 10;
-            }
-        }
-
-        if let Some(elem) = upload_canvas(&canvas, (mx, my), renderer, scale) {
-            elements.push(elem);
-            if let Some(sh) = crate::render::panel_backdrop_element(
-                state,
-                renderer,
-                output,
-                scale,
-                "desktop_ctx",
-                Rectangle::new((mx, my).into(), (mw, mh).into()),
-                18.0,
-                1.0,
-            ) {
-                elements.push(sh);
-            }
-        }
-    }
-
-    // 2b. Dedicated Desktop Icon Right-Click Context Menu
-    if let Some((menu_pos, icon_idx)) = state.overlays.icon_context_menu {
-        let mw = 236;
-        let mh = 194;
-        let mx = (menu_pos.x - output_geo.loc.x).clamp(8, (output_geo.size.w - mw - 8).max(8));
-        let my = (menu_pos.y - output_geo.loc.y).clamp(8, (output_geo.size.h - mh - 8).max(8));
-
-        let mut canvas = Canvas::new(mw, mh);
-        canvas.fill_frosted_backdrop_panel(0, 0, mw, mh, 16);
-
-        let items: [(&str, &str, OverlayClick, bool, bool); 5] = [
-            ("Open", "DblClick", OverlayClick::IconCtxOpen(icon_idx), false, false),
-            ("Rename", "F2", OverlayClick::IconCtxRename(icon_idx), false, false),
-            ("Pin to Dock", "", OverlayClick::IconCtxPin(icon_idx), false, true),
-            ("Properties", "", OverlayClick::IconCtxProperties(icon_idx), false, true),
-            ("Move to Trash", "Del", OverlayClick::IconCtxDelete(icon_idx), true, false),
-        ];
-
-        let mut iy = 10;
-        for (label, hint, act, is_danger, sep_after) in items {
-            let row_rect = Rectangle::new(
-                (output_geo.loc.x + mx + 8, output_geo.loc.y + my + iy).into(),
-                (mw - 16, 30).into(),
-            );
-            let hovered = rect_contains(
-                row_rect,
-                state.pointer_location.x.round() as i32,
-                state.pointer_location.y.round() as i32,
-            );
-            if hovered {
-                let hcol = if is_danger {
-                    [215, 72, 82, 230]
-                } else {
-                    [accent[0], accent[1], accent[2], 225]
-                };
-                canvas.fill_rounded_rect_aa(8, iy, mw - 16, 30, 7, hcol);
-            }
-            let fg = if hovered {
-                if is_danger {
-                    [255, 255, 255, 255]
-                } else {
-                    contrast_fg(accent)
-                }
-            } else if is_danger {
-                if pal.light_mode { [198, 42, 56, 255] } else { [248, 128, 138, 255] }
-            } else {
-                fg_prim
-            };
-            let hint_fg = if hovered {
-                fg
-            } else {
-                fg_sec
-            };
-            canvas.draw_text_px(18, iy + 7, label, 12.5, fg);
-            if !hint.is_empty() {
-                let hw = canvas.measure_text_px(hint, 11.0);
-                canvas.draw_text_px(mw - 18 - hw, iy + 8, hint, 11.0, hint_fg);
-            }
-            state.overlays.hit_regions.push((row_rect, act));
-            iy += 32;
-            if sep_after {
-                canvas.fill_rect_blend(14, iy + 3, mw - 28, 1, pal.divider());
-                iy += 8;
-            }
-        }
-
-        if let Some(elem) = upload_canvas(&canvas, (mx, my), renderer, scale) {
-            elements.push(elem);
-            if let Some(sh) = crate::render::panel_backdrop_element(
-                state,
-                renderer,
-                output,
-                scale,
-                "icon_ctx",
-                Rectangle::new((mx, my).into(), (mw, mh).into()),
-                16.0,
-                1.0,
-            ) {
-                elements.push(sh);
-            }
-        }
-    }
-
-    // 2d. Window Titlebar Right-Click Action Menu
-    if let Some((menu_pos, ref win_id)) = state.overlays.window_context_menu.clone() {
-        let mw = 236;
-        let mh = 224;
-        let mx = (menu_pos.x - output_geo.loc.x).clamp(8, (output_geo.size.w - mw - 8).max(8));
-        let my = (menu_pos.y - output_geo.loc.y).clamp(state.panel.topbar_h() + 4, (output_geo.size.h - mh - 8).max(state.panel.topbar_h() + 4));
-
-        let mut canvas = Canvas::new(mw, mh);
-        canvas.fill_frosted_backdrop_panel(0, 0, mw, mh, 16);
-
-        let is_pinned = state.workspaces.always_on_top.contains(win_id);
-        let is_max = state.workspaces.maximized.contains(win_id);
-        let items: [(&str, OverlayClick, bool, bool); 6] = [
-            ("Minimize", OverlayClick::WinCtxMinimize(win_id.clone()), false, false),
-            (
-                if is_max { "Restore Size" } else { "Maximize" },
-                OverlayClick::WinCtxMaximize(win_id.clone()),
-                false,
-                false,
-            ),
-            (
-                if is_pinned { "Unpin Always on Top" } else { "Always on Top" },
-                OverlayClick::WinCtxPin(win_id.clone()),
-                false,
-                true,
-            ),
-            ("Center on Screen", OverlayClick::WinCtxCenter(win_id.clone()), false, false),
-            ("Move to Next Workspace", OverlayClick::WinCtxNextWs(win_id.clone()), false, true),
-            ("Close Window", OverlayClick::WinCtxClose(win_id.clone()), true, false),
-        ];
-
-        let mut iy = 10;
-        for (label, act, is_danger, sep_after) in items {
-            let row_rect = Rectangle::new(
-                (output_geo.loc.x + mx + 8, output_geo.loc.y + my + iy).into(),
-                (mw - 16, 30).into(),
-            );
-            let hovered = rect_contains(
-                row_rect,
-                state.pointer_location.x.round() as i32,
-                state.pointer_location.y.round() as i32,
-            );
-            if hovered {
-                let hcol = if is_danger {
-                    [215, 72, 82, 230]
-                } else {
-                    [accent[0], accent[1], accent[2], 225]
-                };
-                canvas.fill_rounded_rect_aa(8, iy, mw - 16, 30, 7, hcol);
-            }
-            let fg = if hovered {
-                if is_danger { [255, 255, 255, 255] } else { contrast_fg(accent) }
-            } else if is_danger {
-                if pal.light_mode { [198, 42, 56, 255] } else { [248, 128, 138, 255] }
-            } else {
-                fg_prim
-            };
-            canvas.draw_text_px(18, iy + 7, label, 12.5, fg);
-            state.overlays.hit_regions.push((row_rect, act));
-            iy += 32;
-            if sep_after {
-                canvas.fill_rect_blend(14, iy + 3, mw - 28, 1, pal.divider());
-                iy += 8;
-            }
-        }
-
-        if let Some(elem) = upload_canvas(&canvas, (mx, my), renderer, scale) {
-            elements.push(elem);
-            if let Some(sh) = crate::render::panel_backdrop_element(
-                state,
-                renderer,
-                output,
-                scale,
-                "win_ctx",
-                Rectangle::new((mx, my).into(), (mw, mh).into()),
-                16.0,
-                1.0,
-            ) {
-                elements.push(sh);
-            }
-        }
-    }
-
     // 2e. File / Folder Properties Modal Card
     if let Some(ref props) = state.overlays.properties_modal {
         let pw = 380;
@@ -2237,345 +1942,312 @@ pub fn render_top_overlays(
     }
 
     // 4b. Topbar CPU / RAM Top-5 Processes Popup with Quick Kill
-    if state.overlays.sysmon_popup_open {
-        let sw = 360;
-        let rows = state.overlays.top_processes.len().max(1) as i32;
-        let sh_h = 62 + rows * 34;
-        let sx = (output_geo.size.w - sw - 120).max(16);
-        let sy = state.panel.topbar_h() + 8;
-        let ptr_x = state.pointer_location.x.round() as i32;
-        let ptr_y = state.pointer_location.y.round() as i32;
+    {
+        let sysmon_open = state.overlays.sysmon_popup_open;
+        let popover_frame = if sysmon_open {
+            let sw = 360;
+            let rows = state.overlays.top_processes.len().max(1) as i32;
+            let sh_h = 62 + rows * 34;
+            let sx = (output_geo.size.w - sw - 120).max(16);
+            let sy = state.panel.topbar_h() + 8;
+            let ptr_x = state.pointer_location.x.round() as i32;
+            let ptr_y = state.pointer_location.y.round() as i32;
 
-        let mut canvas = Canvas::new(sw, sh_h);
-        canvas.fill_frosted_backdrop_panel(0, 0, sw, sh_h, 16);
-        let hdr = format!(
-            "Top Processes (CPU {}% · RAM {}%)",
-            state.panel.cpu_usage_pct, state.panel.ram_usage_pct
-        );
-        canvas.draw_text_px(14, 14, &hdr, 13.5, fg_prim);
+            let mut canvas = Canvas::new(sw, sh_h);
+            canvas.fill_frosted_backdrop_panel(0, 0, sw, sh_h, 16);
+            let hdr = format!(
+                "Top Processes (CPU {}% · RAM {}%)",
+                state.panel.cpu_usage_pct, state.panel.ram_usage_pct
+            );
+            canvas.draw_text_px(14, 14, &hdr, 13.5, fg_prim);
 
-        let close_r = Rectangle::new(
-            (output_geo.loc.x + sx + sw - 34, output_geo.loc.y + sy + 10).into(),
-            (22, 22).into(),
-        );
-        canvas.fill_rounded_rect_aa(sw - 34, 10, 22, 22, 6, pill_bg);
-        canvas.draw_text_px(sw - 27, 14, "x", 11.5, fg_prim);
-        state.overlays.hit_regions.push((close_r, OverlayClick::CloseSysMon));
+            let close_r = Rectangle::new(
+                (output_geo.loc.x + sx + sw - 34, output_geo.loc.y + sy + 10).into(),
+                (22, 22).into(),
+            );
+            canvas.fill_rounded_rect_aa(sw - 34, 10, 22, 22, 6, pill_bg);
+            canvas.draw_text_px(sw - 27, 14, "x", 11.5, fg_prim);
+            state.overlays.hit_regions.push((close_r, OverlayClick::CloseSysMon));
 
-        if state.overlays.top_processes.is_empty() {
-            canvas.draw_text_px(16, 48, "Loading top processes...", 12.0, fg_sec);
-        } else {
-            for (idx, p) in state.overlays.top_processes.iter().take(5).enumerate() {
-                let ry = 46 + idx as i32 * 34;
-                canvas.fill_rounded_rect_aa(12, ry, sw - 24, 28, 7, pill_bg);
-                let line = format!("{}  CPU:{}%  MEM:{}%", p.name, p.cpu, p.mem);
-                let short: String = line.chars().take(34).collect();
-                canvas.draw_text_px(18, ry + 7, &short, 11.5, fg_prim);
+            if state.overlays.top_processes.is_empty() {
+                canvas.draw_text_px(16, 48, "Loading top processes...", 12.0, fg_sec);
+            } else {
+                for (idx, p) in state.overlays.top_processes.iter().take(5).enumerate() {
+                    let ry = 46 + idx as i32 * 34;
+                    canvas.fill_rounded_rect_aa(12, ry, sw - 24, 28, 7, pill_bg);
+                    let line = format!("{}  CPU:{}%  MEM:{}%", p.name, p.cpu, p.mem);
+                    let short: String = line.chars().take(34).collect();
+                    canvas.draw_text_px(18, ry + 7, &short, 11.5, fg_prim);
 
-                let kill_r = Rectangle::new(
-                    (output_geo.loc.x + sx + sw - 58, output_geo.loc.y + sy + ry + 3).into(),
-                    (40, 22).into(),
-                );
-                let kbg = if rect_contains(kill_r, ptr_x, ptr_y) {
-                    [225, 76, 92, 220]
-                } else {
-                    [225, 76, 92, 135]
-                };
-                canvas.fill_rounded_rect_aa(sw - 58, ry + 3, 40, 22, 6, kbg);
-                canvas.draw_text_px(sw - 49, ry + 7, "Kill", 11.0, [255, 255, 255, 255]);
-                state.overlays.hit_regions.push((kill_r, OverlayClick::KillProcess(p.pid)));
+                    let kill_r = Rectangle::new(
+                        (output_geo.loc.x + sx + sw - 58, output_geo.loc.y + sy + ry + 3).into(),
+                        (40, 22).into(),
+                    );
+                    let kbg = if rect_contains(kill_r, ptr_x, ptr_y) {
+                        [225, 76, 92, 220]
+                    } else {
+                        [225, 76, 92, 135]
+                    };
+                    canvas.fill_rounded_rect_aa(sw - 58, ry + 3, 40, 22, 6, kbg);
+                    canvas.draw_text_px(sw - 49, ry + 7, "Kill", 11.0, [255, 255, 255, 255]);
+                    state.overlays.hit_regions.push((kill_r, OverlayClick::KillProcess(p.pid)));
+                }
             }
-        }
 
-        if let Some(elem) = upload_canvas(&canvas, (sx, sy), renderer, scale) {
-            elements.push(elem);
-            if let Some(sh) = crate::render::panel_backdrop_element(
-                state,
-                renderer,
-                output,
-                scale,
-                "sysmon_popup",
-                Rectangle::new((sx, sy).into(), (sw, sh_h).into()),
+            let (anchor_x, anchor_y) =
+                topbar_anchor(state, output_geo, state.panel.topbar_sysmon_rect.map(|r| r.loc.x + r.size.w / 2), sx + sw / 2);
+            Some(crate::popover::PopoverFrame::new(
+                std::mem::take(&mut canvas.pixels),
+                sw,
+                sh_h,
+                (sx, sy),
+                anchor_x,
+                anchor_y,
                 16.0,
-                1.0,
-            ) {
-                elements.push(sh);
-            }
-        }
+            ))
+        } else {
+            None
+        };
+        let anim_t = state.animations.step_popover("sysmon_popup", sysmon_open);
+        elements.extend(crate::popover::topbar_popover_elements(
+            state,
+            renderer,
+            output,
+            scale,
+            "sysmon_popup",
+            popover_frame,
+            anim_t,
+        ));
     }
 
     // 5. Real Calendar Popup (leap-year accurate weekday layout + month navigation)
-    if state.overlays.calendar_open {
-        let cal_w = 286;
-        let cal_h = 282;
-        let cal_x = (output_geo.size.w - cal_w - 12).max(8);
-        let cal_y = if state.panel.dock_mode || state.panel.panel_top {
-            state.panel.topbar_h() + 8
+    {
+        let popover_frame = if state.overlays.calendar_open {
+            let cal_w = 286;
+            let cal_h = 282;
+            let cal_x = (output_geo.size.w - cal_w - 12).max(8);
+            let cal_y = if state.panel.dock_mode || state.panel.panel_top {
+                state.panel.topbar_h() + 8
+            } else {
+                (output_geo.size.h - 36 - cal_h - 8).max(8)
+            };
+            let ptr_x = state.pointer_location.x.round() as i32;
+            let ptr_y = state.pointer_location.y.round() as i32;
+
+            let mut canvas = Canvas::new(cal_w, cal_h);
+            canvas.fill_frosted_backdrop_panel(0, 0, cal_w, cal_h, 18);
+
+            let (date_header, start_mon_0, days_in_month, today_opt) =
+                calendar_grid_info(state.overlays.cal_month_offset);
+            canvas.draw_text_px(16, 14, &date_header, 14.0, fg_prim);
+
+            let prev_rect = Rectangle::new(
+                (output_geo.loc.x + cal_x + cal_w - 94, output_geo.loc.y + cal_y + 11).into(),
+                (24, 22).into(),
+            );
+            let today_rect = Rectangle::new(
+                (output_geo.loc.x + cal_x + cal_w - 66, output_geo.loc.y + cal_y + 11).into(),
+                (26, 22).into(),
+            );
+            let next_rect = Rectangle::new(
+                (output_geo.loc.x + cal_x + cal_w - 36, output_geo.loc.y + cal_y + 11).into(),
+                (24, 22).into(),
+            );
+
+            for (r, x_off, lbl, act) in [
+                (prev_rect, cal_w - 94, "<", OverlayClick::CalPrevMonth),
+                (today_rect, cal_w - 66, "•", OverlayClick::CalToday),
+                (next_rect, cal_w - 36, ">", OverlayClick::CalNextMonth),
+            ] {
+                let bg = if rect_contains(r, ptr_x, ptr_y) {
+                    [accent[0], accent[1], accent[2], 78]
+                } else {
+                    pill_bg
+                };
+                canvas.fill_rounded_rect_aa(x_off, 11, r.size.w, 22, 6, bg);
+                canvas.draw_text_px(x_off + (r.size.w - 6) / 2, 15, lbl, 11.5, fg_prim);
+                state.overlays.hit_regions.push((r, act));
+            }
+
+            canvas.fill_rounded_rect_aa(12, 42, cal_w - 24, 24, 6, pill_bg);
+            canvas.draw_text_px(
+                20,
+                47,
+                "Mo   Tu   We   Th   Fr   Sa   Su",
+                12.0,
+                fg_sec,
+            );
+
+            for day in 1..=days_in_month {
+                let slot = start_mon_0 + (day - 1);
+                let col = slot % 7;
+                let row = slot / 7;
+                let dx = 18 + col * 36;
+                let dy = 74 + row * 31;
+                let is_today = today_opt == Some(day);
+                if is_today {
+                    canvas.fill_rounded_rect_aa(dx - 4, dy - 3, 28, 24, 7, [accent[0], accent[1], accent[2], 240]);
+                    canvas.draw_text_px(dx + 2, dy, &format!("{:2}", day), 12.5, contrast_fg(accent));
+                } else {
+                    let col_fg = if col >= 5 { fg_sec } else { fg_prim };
+                    canvas.draw_text_px(dx + 2, dy, &format!("{:2}", day), 12.5, col_fg);
+                }
+            }
+
+            state.overlays.hit_regions.insert(
+                0,
+                (
+                    Rectangle::new(
+                        (output_geo.loc.x + cal_x, output_geo.loc.y + cal_y).into(),
+                        (cal_w, cal_h).into(),
+                    ),
+                    OverlayClick::CloseCalendar,
+                ),
+            );
+
+            let (anchor_x, anchor_y) = topbar_anchor(state, output_geo, state.panel.topbar_clock_rect.map(|r| r.loc.x + r.size.w / 2), cal_x + cal_w - 64);
+            Some(crate::popover::PopoverFrame::new(
+                std::mem::take(&mut canvas.pixels),
+                cal_w,
+                cal_h,
+                (cal_x, cal_y),
+                anchor_x,
+                anchor_y,
+                18.0,
+            ))
         } else {
-            (output_geo.size.h - 36 - cal_h - 8).max(8)
+            None
         };
-        let ptr_x = state.pointer_location.x.round() as i32;
-        let ptr_y = state.pointer_location.y.round() as i32;
+        let anim_t = state.animations.calendar_open_anim;
+        elements.extend(crate::popover::topbar_popover_elements(
+            state,
+            renderer,
+            output,
+            scale,
+            "calendar",
+            popover_frame,
+            anim_t,
+        ));
+    }
 
-        let mut canvas = Canvas::new(cal_w, cal_h);
-        canvas.fill_frosted_backdrop_panel(0, 0, cal_w, cal_h, 18);
+    // 6. Notification Center Drawer
+    {
+        let popover_frame = if state.overlays.notif_drawer_open {
+            let nw = 356;
+            let max_body_w = nw - 48;
+            let probe = Canvas::new(1, 1);
+            let mut prepared_cards: Vec<(String, Vec<String>, i32)> = Vec::new();
+            let mut cards_total_h = 0i32;
+            for (title, body) in state.overlays.history.iter().take(4) {
+                let mut lines: Vec<String> = Vec::new();
+                let mut cur_line = String::new();
+                for word in body.split_whitespace() {
+                    let cand = if cur_line.is_empty() {
+                        word.to_string()
+                    } else {
+                        format!("{} {}", cur_line, word)
+                    };
+                    if probe.measure_text_px(&cand, 11.5) <= max_body_w {
+                        cur_line = cand;
+                    } else {
+                        if !cur_line.is_empty() {
+                            lines.push(cur_line);
+                        }
+                        cur_line = word.to_string();
+                    }
+                }
+                if !cur_line.is_empty() {
+                    lines.push(cur_line);
+                }
+                if lines.is_empty() {
+                    lines.push(String::new());
+                }
+                let card_h = 34 + (lines.len() as i32) * 16;
+                cards_total_h += card_h + 8;
+                prepared_cards.push((title.clone(), lines, card_h));
+            }
+            let nh = if prepared_cards.is_empty() {
+                148
+            } else {
+                (58 + cards_total_h).clamp(160, 440)
+            };
+            let nx = (output_geo.size.w - nw - 12).max(8);
+            let ny = if state.panel.dock_mode || state.panel.panel_top {
+                state.panel.topbar_h() + 8
+            } else {
+                (output_geo.size.h - 36 - nh - 8).max(8)
+            };
+            let ptr_x = state.pointer_location.x.round() as i32;
+            let ptr_y = state.pointer_location.y.round() as i32;
 
-        let (date_header, start_mon_0, days_in_month, today_opt) =
-            calendar_grid_info(state.overlays.cal_month_offset);
-        canvas.draw_text_px(16, 14, &date_header, 14.0, fg_prim);
+            let mut canvas = Canvas::new(nw, nh);
+            canvas.fill_frosted_backdrop_panel(0, 0, nw, nh, 18);
+            canvas.draw_text_px(
+                16,
+                14,
+                "Notification Center",
+                14.5,
+                fg_prim,
+            );
 
-        let prev_rect = Rectangle::new(
-            (output_geo.loc.x + cal_x + cal_w - 94, output_geo.loc.y + cal_y + 11).into(),
-            (24, 22).into(),
-        );
-        let today_rect = Rectangle::new(
-            (output_geo.loc.x + cal_x + cal_w - 66, output_geo.loc.y + cal_y + 11).into(),
-            (26, 22).into(),
-        );
-        let next_rect = Rectangle::new(
-            (output_geo.loc.x + cal_x + cal_w - 36, output_geo.loc.y + cal_y + 11).into(),
-            (24, 22).into(),
-        );
-
-        for (r, x_off, lbl, act) in [
-            (prev_rect, cal_w - 94, "<", OverlayClick::CalPrevMonth),
-            (today_rect, cal_w - 66, "•", OverlayClick::CalToday),
-            (next_rect, cal_w - 36, ">", OverlayClick::CalNextMonth),
-        ] {
-            let bg = if rect_contains(r, ptr_x, ptr_y) {
+            let clear_rect = Rectangle::new(
+                (output_geo.loc.x + nx + nw - 90, output_geo.loc.y + ny + 11).into(),
+                (76, 24).into(),
+            );
+            let clear_bg = if rect_contains(clear_rect, ptr_x, ptr_y) {
                 [accent[0], accent[1], accent[2], 78]
             } else {
                 pill_bg
             };
-            canvas.fill_rounded_rect_aa(x_off, 11, r.size.w, 22, 6, bg);
-            canvas.draw_text_px(x_off + (r.size.w - 6) / 2, 15, lbl, 11.5, fg_prim);
-            state.overlays.hit_regions.push((r, act));
-        }
+            canvas.fill_rounded_rect_aa(nw - 90, 11, 76, 24, 8, clear_bg);
+            canvas.draw_text_px(nw - 79, 15, "Clear All", 12.0, fg_prim);
+            state
+                .overlays
+                .hit_regions
+                .push((clear_rect, OverlayClick::ClearNotifications));
 
-        canvas.fill_rounded_rect_aa(12, 42, cal_w - 24, 24, 6, pill_bg);
-        canvas.draw_text_px(
-            20,
-            47,
-            "Mo   Tu   We   Th   Fr   Sa   Su",
-            12.0,
-            fg_sec,
-        );
-
-        for day in 1..=days_in_month {
-            let slot = start_mon_0 + (day - 1);
-            let col = slot % 7;
-            let row = slot / 7;
-            let dx = 18 + col * 36;
-            let dy = 74 + row * 31;
-            let is_today = today_opt == Some(day);
-            if is_today {
-                canvas.fill_rounded_rect_aa(dx - 4, dy - 3, 28, 24, 7, [accent[0], accent[1], accent[2], 240]);
-                canvas.draw_text_px(dx + 2, dy, &format!("{:2}", day), 12.5, contrast_fg(accent));
+            if prepared_cards.is_empty() {
+                canvas.draw_text_px(16, 62, "No recent notifications.", 12.5, fg_sec);
             } else {
-                let col_fg = if col >= 5 { fg_sec } else { fg_prim };
-                canvas.draw_text_px(dx + 2, dy, &format!("{:2}", day), 12.5, col_fg);
-            }
-        }
-
-        state.overlays.hit_regions.insert(
-            0,
-            (
-                Rectangle::new(
-                    (output_geo.loc.x + cal_x, output_geo.loc.y + cal_y).into(),
-                    (cal_w, cal_h).into(),
-                ),
-                OverlayClick::CloseCalendar,
-            ),
-        );
-
-        let anim_t = state.animations.calendar_open_anim;
-        if state.animations.enabled && anim_t < 0.995 {
-            if let Some(elem) = crate::animation::render_topbar_genie_canvas(
-                &canvas.pixels,
-                cal_w,
-                cal_h,
-                Point::from((cal_x, cal_y)),
-                cal_w - 64,
-                anim_t,
-                renderer,
-                scale,
-            ) {
-                elements.push(elem);
-                let (bd_rect, bd_alpha) = crate::render::animated_topbar_backdrop_rect(
-                    Rectangle::new((cal_x, cal_y).into(), (cal_w, cal_h).into()),
-                    cal_w - 64,
-                    anim_t,
-                );
-                if let Some(sh) = crate::render::panel_backdrop_element(
-                    state,
-                    renderer,
-                    output,
-                    scale,
-                    "calendar",
-                    bd_rect,
-                    18.0,
-                    bd_alpha,
-                ) {
-                    elements.push(sh);
-                }
-            }
-        } else if let Some(elem) = upload_canvas(&canvas, (cal_x, cal_y), renderer, scale) {
-            elements.push(elem);
-            if let Some(sh) = crate::render::panel_backdrop_element(
-                state,
-                renderer,
-                output,
-                scale,
-                "calendar",
-                Rectangle::new((cal_x, cal_y).into(), (cal_w, cal_h).into()),
-                18.0,
-                1.0,
-            ) {
-                elements.push(sh);
-            }
-        }
-    }
-
-    // 6. Notification Center Drawer
-    if state.overlays.notif_drawer_open {
-        let nw = 356;
-        let max_body_w = nw - 48;
-        let probe = Canvas::new(1, 1);
-        let mut prepared_cards: Vec<(String, Vec<String>, i32)> = Vec::new();
-        let mut cards_total_h = 0i32;
-        for (title, body) in state.overlays.history.iter().take(4) {
-            let mut lines: Vec<String> = Vec::new();
-            let mut cur_line = String::new();
-            for word in body.split_whitespace() {
-                let cand = if cur_line.is_empty() {
-                    word.to_string()
-                } else {
-                    format!("{} {}", cur_line, word)
-                };
-                if probe.measure_text_px(&cand, 11.5) <= max_body_w {
-                    cur_line = cand;
-                } else {
-                    if !cur_line.is_empty() {
-                        lines.push(cur_line);
+                let mut iy = 48;
+                for (title, lines, card_h) in prepared_cards {
+                    if iy + card_h > nh - 8 {
+                        break;
                     }
-                    cur_line = word.to_string();
+                    canvas.fill_rounded_rect_aa(12, iy, nw - 24, card_h, 12, pill_bg);
+                    canvas.fill_rounded_rect_aa(14, iy + 8, 3, card_h - 16, 2, [accent[0], accent[1], accent[2], 235]);
+                    let st: String = title.chars().take(38).collect();
+                    canvas.draw_text_bold_px(24, iy + 8, &st, 12.5, fg_prim);
+                    for (li, line) in lines.iter().enumerate() {
+                        canvas.draw_text_px(24, iy + 27 + li as i32 * 16, line, 11.5, fg_sec);
+                    }
+                    iy += card_h + 8;
                 }
             }
-            if !cur_line.is_empty() {
-                lines.push(cur_line);
-            }
-            if lines.is_empty() {
-                lines.push(String::new());
-            }
-            let card_h = 34 + (lines.len() as i32) * 16;
-            cards_total_h += card_h + 8;
-            prepared_cards.push((title.clone(), lines, card_h));
-        }
-        let nh = if prepared_cards.is_empty() {
-            148
-        } else {
-            (58 + cards_total_h).clamp(160, 440)
-        };
-        let nx = (output_geo.size.w - nw - 12).max(8);
-        let ny = if state.panel.dock_mode || state.panel.panel_top {
-            state.panel.topbar_h() + 8
-        } else {
-            (output_geo.size.h - 36 - nh - 8).max(8)
-        };
-        let ptr_x = state.pointer_location.x.round() as i32;
-        let ptr_y = state.pointer_location.y.round() as i32;
 
-        let mut canvas = Canvas::new(nw, nh);
-        canvas.fill_frosted_backdrop_panel(0, 0, nw, nh, 18);
-        canvas.draw_text_px(
-            16,
-            14,
-            "Notification Center",
-            14.5,
-            fg_prim,
-        );
-
-        let clear_rect = Rectangle::new(
-            (output_geo.loc.x + nx + nw - 90, output_geo.loc.y + ny + 11).into(),
-            (76, 24).into(),
-        );
-        let clear_bg = if rect_contains(clear_rect, ptr_x, ptr_y) {
-            [accent[0], accent[1], accent[2], 78]
-        } else {
-            pill_bg
-        };
-        canvas.fill_rounded_rect_aa(nw - 90, 11, 76, 24, 8, clear_bg);
-        canvas.draw_text_px(nw - 79, 15, "Clear All", 12.0, fg_prim);
-        state
-            .overlays
-            .hit_regions
-            .push((clear_rect, OverlayClick::ClearNotifications));
-
-        if prepared_cards.is_empty() {
-            canvas.draw_text_px(16, 62, "No recent notifications.", 12.5, fg_sec);
-        } else {
-            let mut iy = 48;
-            for (title, lines, card_h) in prepared_cards {
-                if iy + card_h > nh - 8 {
-                    break;
-                }
-                canvas.fill_rounded_rect_aa(12, iy, nw - 24, card_h, 12, pill_bg);
-                canvas.fill_rounded_rect_aa(14, iy + 8, 3, card_h - 16, 2, [accent[0], accent[1], accent[2], 235]);
-                let st: String = title.chars().take(38).collect();
-                canvas.draw_text_bold_px(24, iy + 8, &st, 12.5, fg_prim);
-                for (li, line) in lines.iter().enumerate() {
-                    canvas.draw_text_px(24, iy + 27 + li as i32 * 16, line, 11.5, fg_sec);
-                }
-                iy += card_h + 8;
-            }
-        }
-
-        let anim_t = state.animations.notif_open_anim;
-        if state.animations.enabled && anim_t < 0.995 {
-            if let Some(elem) = crate::animation::render_topbar_genie_canvas(
-                &canvas.pixels,
+            let (anchor_x, anchor_y) = topbar_anchor(state, output_geo, state.panel.topbar_notif_anchor_x, nx + nw - 110);
+            Some(crate::popover::PopoverFrame::new(
+                std::mem::take(&mut canvas.pixels),
                 nw,
                 nh,
-                Point::from((nx, ny)),
-                nw - 110,
-                anim_t,
-                renderer,
-                scale,
-            ) {
-                elements.push(elem);
-                let (bd_rect, bd_alpha) = crate::render::animated_topbar_backdrop_rect(
-                    Rectangle::new((nx, ny).into(), (nw, nh).into()),
-                    nw - 110,
-                    anim_t,
-                );
-                if let Some(sh) = crate::render::panel_backdrop_element(
-                    state,
-                    renderer,
-                    output,
-                    scale,
-                    "notif_drawer",
-                    bd_rect,
-                    18.0,
-                    bd_alpha,
-                ) {
-                    elements.push(sh);
-                }
-            }
-        } else if let Some(elem) = upload_canvas(&canvas, (nx, ny), renderer, scale) {
-            elements.push(elem);
-            if let Some(sh) = crate::render::panel_backdrop_element(
-                state,
-                renderer,
-                output,
-                scale,
-                "notif_drawer",
-                Rectangle::new((nx, ny).into(), (nw, nh).into()),
+                (nx, ny),
+                anchor_x,
+                anchor_y,
                 18.0,
-                1.0,
-            ) {
-                elements.push(sh);
-            }
-        }
+            ))
+        } else {
+            None
+        };
+        let anim_t = state.animations.notif_open_anim;
+        elements.extend(crate::popover::topbar_popover_elements(
+            state,
+            renderer,
+            output,
+            scale,
+            "notif_drawer",
+            popover_frame,
+            anim_t,
+        ));
     }
 
     // 6b. macOS-style Control Center: modular tile grid.
@@ -2586,367 +2258,337 @@ pub fn render_top_overlays(
     //   [ Display: brightness slider (full width)                ]
     //   [ Sound: volume slider (full width)                      ]
     //   [ System Settings…                                       ]
-    if state.overlays.control_center_open {
-        let wifi_expanded = state.overlays.cc_wifi_expanded;
-        let bt_expanded = state.overlays.cc_bt_expanded;
-        let list_rows = if wifi_expanded {
-            state.settings.wifi_networks.len().clamp(1, 5) as i32
-        } else if bt_expanded {
-            state.settings.bt_devices.len().clamp(1, 5) as i32
-        } else {
-            0
-        };
-        let extra_h = if wifi_expanded || bt_expanded {
-            40 + list_rows * 32 + 10
-        } else {
-            0
-        };
-
-        const PAD: i32 = 12;
-        const GAP: i32 = 10;
-        const GRID_H: i32 = 148;
-        const SLIDER_H: i32 = 62;
-        const SETTINGS_ROW_H: i32 = 38;
-        let cc_w = 360;
-        let cc_h = PAD + GRID_H + GAP + extra_h + SLIDER_H + GAP + SLIDER_H + GAP + SETTINGS_ROW_H + PAD;
-        let cc_x = (output_geo.size.w - cc_w - 12).max(8);
-        let cc_y = if state.panel.dock_mode || state.panel.panel_top {
-            state.panel.topbar_h() + 8
-        } else {
-            (output_geo.size.h - 36 - cc_h - 8).max(8)
-        };
-        let ptr_x = state.pointer_location.x.round() as i32;
-        let ptr_y = state.pointer_location.y.round() as i32;
-        let to_global = |x: i32, y: i32, w: i32, h: i32| -> Rectangle<i32, Logical> {
-            Rectangle::new(
-                (output_geo.loc.x + cc_x + x, output_geo.loc.y + cc_y + y).into(),
-                (w, h).into(),
-            )
-        };
-        let accent_fill = [accent[0], accent[1], accent[2], 240];
-        let on_accent = contrast_fg(accent);
-
-        let mut canvas = Canvas::new(cc_w, cc_h);
-        canvas.fill_frosted_backdrop_panel(0, 0, cc_w, cc_h, 18);
-
-        let col_w = (cc_w - PAD * 2 - GAP) / 2;
-        let left_x = PAD;
-        let right_x = PAD + col_w + GAP;
-        let grid_y = PAD;
-
-        // ---- Connectivity module (left) ----
-        canvas.fill_rounded_rect_aa(left_x, grid_y, col_w, GRID_H, 14, pill_bg);
-        let wifi_on = !state.settings.wifi_status.to_lowercase().contains("off");
-        let adshield_sub = if state.adshield.enabled {
-            format!("{} blocked", state.adshield.blocked_count)
-        } else {
-            "Off".to_string()
-        };
-        let conn_rows: [(&str, String, bool, OverlayClick, Option<(bool, OverlayClick)>); 3] = [
-            (
-                "Wi-Fi",
-                if wifi_on { "On".to_string() } else { "Off".to_string() },
-                wifi_on,
-                OverlayClick::ControlToggleWifi,
-                Some((wifi_expanded, OverlayClick::ControlExpandWifi)),
-            ),
-            (
-                "Bluetooth",
-                if state.settings.bt_powered { "On".to_string() } else { "Off".to_string() },
-                state.settings.bt_powered,
-                OverlayClick::ControlToggleBt,
-                Some((bt_expanded, OverlayClick::ControlExpandBt)),
-            ),
-            (
-                "AdShield",
-                adshield_sub,
-                state.adshield.enabled,
-                OverlayClick::ControlToggleAdShield,
-                None,
-            ),
-        ];
-        let row_h = (GRID_H - 12) / 3;
-        for (i, (lbl, sub, active, act, expand_opt)) in conn_rows.into_iter().enumerate() {
-            let ry = grid_y + 6 + i as i32 * row_h;
-            let chev_w = if expand_opt.is_some() { 24 } else { 0 };
-            let main_w = col_w - 12 - chev_w;
-            let row_rect = to_global(left_x + 6, ry, main_w, row_h);
-            if rect_contains(row_rect, ptr_x, ptr_y) {
-                canvas.fill_rounded_rect_aa(left_x + 6, ry + 2, main_w, row_h - 4, 9, pill_hov);
-            }
-            let icx = (left_x + 22) as f32;
-            let icy = (ry + row_h / 2) as f32;
-            canvas.fill_circle_aa(icx, icy, 13.0, if active { accent_fill } else { pill_hov });
-            let ifg = if active { on_accent } else { fg_prim };
-            match i {
-                0 => crate::icons::draw_wifi_glyph(&mut canvas, icx, icy + 5.0, 0.9, ifg),
-                1 => crate::icons::draw_bluetooth_glyph(&mut canvas, icx, icy, 0.95, ifg),
-                _ => crate::icons::draw_shield_glyph(&mut canvas, icx, icy, active, 0.95, ifg),
-            }
-            let text_x = left_x + 42;
-            let text_w = main_w - 42;
-            canvas.draw_text_bold_px(text_x, ry + row_h / 2 - 15, &canvas.ellipsize_bold(lbl, 12.5, text_w), 12.5, fg_prim);
-            canvas.draw_text_px(text_x, ry + row_h / 2 + 1, &canvas.ellipsize(&sub, 10.5, text_w), 10.5, fg_sec);
-            state.overlays.hit_regions.push((row_rect, act));
-
-            if let Some((is_exp, exp_act)) = expand_opt {
-                let ex = left_x + col_w - 6 - chev_w;
-                let exp_rect = to_global(ex, ry + (row_h - 26) / 2, chev_w, 26);
-                if is_exp {
-                    canvas.fill_rounded_rect_aa(ex, ry + (row_h - 26) / 2, chev_w, 26, 7, [accent[0], accent[1], accent[2], 78]);
-                } else if rect_contains(exp_rect, ptr_x, ptr_y) {
-                    canvas.fill_rounded_rect_aa(ex, ry + (row_h - 26) / 2, chev_w, 26, 7, pill_hov);
-                }
-                let gx = (ex + chev_w / 2) as f32;
-                if is_exp {
-                    crate::icons::draw_thick_line(&mut canvas, gx - 4.0, icy - 2.0, gx, icy + 2.0, 0.9, fg_prim);
-                    crate::icons::draw_thick_line(&mut canvas, gx, icy + 2.0, gx + 4.0, icy - 2.0, 0.9, fg_prim);
-                } else {
-                    crate::icons::draw_thick_line(&mut canvas, gx - 2.0, icy - 4.0, gx + 2.0, icy, 0.9, fg_prim);
-                    crate::icons::draw_thick_line(&mut canvas, gx + 2.0, icy, gx - 2.0, icy + 4.0, 0.9, fg_prim);
-                }
-                state.overlays.hit_regions.push((exp_rect, exp_act));
-            }
-        }
-
-        // ---- Right column: Dark Mode (wide), then Layout + Minimize Effect ----
-        let tile_h = (GRID_H - GAP) / 2;
-        let dark = !state.panel.light_mode;
-        let dm_rect = to_global(right_x, grid_y, col_w, tile_h);
-        let dm_bg = if rect_contains(dm_rect, ptr_x, ptr_y) { pill_hov } else { pill_bg };
-        canvas.fill_rounded_rect_aa(right_x, grid_y, col_w, tile_h, 14, dm_bg);
-        let dcx = (right_x + 26) as f32;
-        let dcy = (grid_y + tile_h / 2) as f32;
-        canvas.fill_circle_aa(dcx, dcy, 15.0, if dark { accent_fill } else { pill_hov });
-        if dark {
-            crate::icons::draw_moon_glyph(&mut canvas, dcx, dcy, 0.95, on_accent);
-        } else {
-            crate::icons::draw_sun_glyph(&mut canvas, dcx, dcy, 0.95, fg_prim);
-        }
-        canvas.draw_text_bold_px(right_x + 50, grid_y + tile_h / 2 - 15, "Dark Mode", 12.5, fg_prim);
-        canvas.draw_text_px(right_x + 50, grid_y + tile_h / 2 + 1, if dark { "On" } else { "Off" }, 10.5, fg_sec);
-        state.overlays.hit_regions.push((dm_rect, OverlayClick::ControlToggleLightMode));
-
-        let small_w = (col_w - GAP) / 2;
-        let small_y = grid_y + tile_h + GAP;
-        let layout = state.workspaces.active_layout();
-        let layout_lbl = match layout {
-            crate::state::LayoutMode::Floating => "Floating",
-            crate::state::LayoutMode::MasterStack => "Stack",
-            crate::state::LayoutMode::Dwindle => "Dwindle",
-        };
-        let fx_lbl = match state.animations.minimize_effect {
-            crate::animation::MinimizeEffect::MagicLamp => "Genie",
-            crate::animation::MinimizeEffect::ScaleGlide => "Scale",
-            crate::animation::MinimizeEffect::Off => "Off",
-        };
-        let small_tiles = [
-            ("Layout", layout_lbl, state.workspaces.tiling_enabled(), OverlayClick::ControlToggleTiling),
-            (
-                "Minimize",
-                fx_lbl,
-                state.animations.minimize_effect != crate::animation::MinimizeEffect::Off,
-                OverlayClick::ControlCycleMinimize,
-            ),
-        ];
-        for (ti, (title, sub, active, act)) in small_tiles.into_iter().enumerate() {
-            let tx = right_x + ti as i32 * (small_w + GAP);
-            let t_rect = to_global(tx, small_y, small_w, tile_h);
-            let bg = if rect_contains(t_rect, ptr_x, ptr_y) { pill_hov } else { pill_bg };
-            canvas.fill_rounded_rect_aa(tx, small_y, small_w, tile_h, 14, bg);
-            let gcx = (tx + small_w / 2) as f32;
-            let gcy = (small_y + 20) as f32;
-            canvas.fill_circle_aa(gcx, gcy, 12.0, if active { accent_fill } else { pill_hov });
-            let gfg = if active { on_accent } else { fg_prim };
-            if ti == 0 {
-                crate::icons::draw_tiling_glyph(&mut canvas, gcx, gcy, 0.85, gfg);
+    {
+        let popover_frame = if state.overlays.control_center_open {
+            let wifi_expanded = state.overlays.cc_wifi_expanded;
+            let bt_expanded = state.overlays.cc_bt_expanded;
+            let list_rows = if wifi_expanded {
+                state.settings.wifi_networks.len().clamp(1, 5) as i32
+            } else if bt_expanded {
+                state.settings.bt_devices.len().clamp(1, 5) as i32
             } else {
-                crate::icons::draw_sparkle_glyph(&mut canvas, gcx, gcy, 0.9, gfg);
-            }
-            let tw = canvas.measure_text_bold_px(title, 11.0);
-            canvas.draw_text_bold_px(tx + (small_w - tw) / 2, small_y + 37, title, 11.0, fg_prim);
-            let sw = canvas.measure_text_px(sub, 10.0);
-            canvas.draw_text_px(tx + (small_w - sw) / 2, small_y + 51, sub, 10.0, fg_sec);
-            state.overlays.hit_regions.push((t_rect, act));
-        }
-
-        // ---- Expanded Wi-Fi networks / Bluetooth devices (full width) ----
-        let mut y = grid_y + GRID_H + GAP;
-        if wifi_expanded || bt_expanded {
-            let sub_y = y;
-            let sub_h = extra_h - GAP;
-            let list_w = cc_w - PAD * 2;
-            canvas.fill_rounded_rect_aa(PAD, sub_y, list_w, sub_h, 14, pill_bg);
-            let header_txt = if wifi_expanded {
-                &state.settings.wifi_status
-            } else {
-                &state.settings.bt_status
+                0
             };
-            let short_hdr = canvas.ellipsize(header_txt, 11.5, list_w - 24);
-            canvas.draw_text_px(PAD + 12, sub_y + 9, &short_hdr, 11.5, [accent[0], accent[1], accent[2], 245]);
-
-            let rows: Vec<(String, String, bool, OverlayClick)> = if wifi_expanded {
-                state
-                    .settings
-                    .wifi_networks
-                    .iter()
-                    .take(5)
-                    .enumerate()
-                    .map(|(idx, net)| {
-                        let sig = if net.in_use { format!("{}% · Connected", net.signal) } else { format!("{}%", net.signal) };
-                        (net.ssid.clone(), sig, net.in_use, OverlayClick::ControlConnectWifi(idx))
-                    })
-                    .collect()
+            let extra_h = if wifi_expanded || bt_expanded {
+                40 + list_rows * 32 + 10
             } else {
-                state
-                    .settings
-                    .bt_devices
-                    .iter()
-                    .take(5)
-                    .enumerate()
-                    .map(|(idx, dev)| {
-                        let st = if dev.connected { "Connected" } else { "Connect" };
-                        (dev.name.clone(), st.to_string(), dev.connected, OverlayClick::ControlConnectBt(idx))
-                    })
-                    .collect()
+                0
             };
-            if rows.is_empty() {
-                let msg = if wifi_expanded { "Scanning for networks…" } else { "No paired devices" };
-                canvas.draw_text_px(PAD + 12, sub_y + 36, msg, 11.5, fg_sec);
+
+            const PAD: i32 = 12;
+            const GAP: i32 = 10;
+            const GRID_H: i32 = 148;
+            const SLIDER_H: i32 = 62;
+            const SETTINGS_ROW_H: i32 = 38;
+            let cc_w = 360;
+            let cc_h = PAD + GRID_H + GAP + extra_h + SLIDER_H + GAP + SLIDER_H + GAP + SETTINGS_ROW_H + PAD;
+            let cc_x = (output_geo.size.w - cc_w - 12).max(8);
+            let cc_y = if state.panel.dock_mode || state.panel.panel_top {
+                state.panel.topbar_h() + 8
+            } else {
+                (output_geo.size.h - 36 - cc_h - 8).max(8)
+            };
+            let ptr_x = state.pointer_location.x.round() as i32;
+            let ptr_y = state.pointer_location.y.round() as i32;
+            let to_global = |x: i32, y: i32, w: i32, h: i32| -> Rectangle<i32, Logical> {
+                Rectangle::new(
+                    (output_geo.loc.x + cc_x + x, output_geo.loc.y + cc_y + y).into(),
+                    (w, h).into(),
+                )
+            };
+            let accent_fill = [accent[0], accent[1], accent[2], 240];
+            let on_accent = contrast_fg(accent);
+
+            let mut canvas = Canvas::new(cc_w, cc_h);
+            canvas.fill_frosted_backdrop_panel(0, 0, cc_w, cc_h, 18);
+
+            let col_w = (cc_w - PAD * 2 - GAP) / 2;
+            let left_x = PAD;
+            let right_x = PAD + col_w + GAP;
+            let grid_y = PAD;
+
+            // ---- Connectivity module (left) ----
+            canvas.fill_rounded_rect_aa(left_x, grid_y, col_w, GRID_H, 14, pill_bg);
+            let wifi_on = !state.settings.wifi_status.to_lowercase().contains("off");
+            let adshield_sub = if state.adshield.enabled {
+                format!("{} blocked", state.adshield.blocked_count)
+            } else {
+                "Off".to_string()
+            };
+            let conn_rows: [(&str, String, bool, OverlayClick, Option<(bool, OverlayClick)>); 3] = [
+                (
+                    "Wi-Fi",
+                    if wifi_on { "On".to_string() } else { "Off".to_string() },
+                    wifi_on,
+                    OverlayClick::ControlToggleWifi,
+                    Some((wifi_expanded, OverlayClick::ControlExpandWifi)),
+                ),
+                (
+                    "Bluetooth",
+                    if state.settings.bt_powered { "On".to_string() } else { "Off".to_string() },
+                    state.settings.bt_powered,
+                    OverlayClick::ControlToggleBt,
+                    Some((bt_expanded, OverlayClick::ControlExpandBt)),
+                ),
+                (
+                    "AdShield",
+                    adshield_sub,
+                    state.adshield.enabled,
+                    OverlayClick::ControlToggleAdShield,
+                    None,
+                ),
+            ];
+            let row_h = (GRID_H - 12) / 3;
+            for (i, (lbl, sub, active, act, expand_opt)) in conn_rows.into_iter().enumerate() {
+                let ry = grid_y + 6 + i as i32 * row_h;
+                let chev_w = if expand_opt.is_some() { 24 } else { 0 };
+                let main_w = col_w - 12 - chev_w;
+                let row_rect = to_global(left_x + 6, ry, main_w, row_h);
+                if rect_contains(row_rect, ptr_x, ptr_y) {
+                    canvas.fill_rounded_rect_aa(left_x + 6, ry + 2, main_w, row_h - 4, 9, pill_hov);
+                }
+                let icx = (left_x + 22) as f32;
+                let icy = (ry + row_h / 2) as f32;
+                canvas.fill_circle_aa(icx, icy, 13.0, if active { accent_fill } else { pill_hov });
+                let ifg = if active { on_accent } else { fg_prim };
+                match i {
+                    0 => crate::icons::draw_wifi_glyph(&mut canvas, icx, icy + 5.0, 0.9, ifg),
+                    1 => crate::icons::draw_bluetooth_glyph(&mut canvas, icx, icy, 0.95, ifg),
+                    _ => crate::icons::draw_shield_glyph(&mut canvas, icx, icy, active, 0.95, ifg),
+                }
+                let text_x = left_x + 42;
+                let text_w = main_w - 42;
+                canvas.draw_text_bold_px(text_x, ry + row_h / 2 - 15, &canvas.ellipsize_bold(lbl, 12.5, text_w), 12.5, fg_prim);
+                canvas.draw_text_px(text_x, ry + row_h / 2 + 1, &canvas.ellipsize(&sub, 10.5, text_w), 10.5, fg_sec);
+                state.overlays.hit_regions.push((row_rect, act));
+
+                if let Some((is_exp, exp_act)) = expand_opt {
+                    let ex = left_x + col_w - 6 - chev_w;
+                    let exp_rect = to_global(ex, ry + (row_h - 26) / 2, chev_w, 26);
+                    if is_exp {
+                        canvas.fill_rounded_rect_aa(ex, ry + (row_h - 26) / 2, chev_w, 26, 7, [accent[0], accent[1], accent[2], 78]);
+                    } else if rect_contains(exp_rect, ptr_x, ptr_y) {
+                        canvas.fill_rounded_rect_aa(ex, ry + (row_h - 26) / 2, chev_w, 26, 7, pill_hov);
+                    }
+                    let gx = (ex + chev_w / 2) as f32;
+                    if is_exp {
+                        crate::icons::draw_thick_line(&mut canvas, gx - 4.0, icy - 2.0, gx, icy + 2.0, 0.9, fg_prim);
+                        crate::icons::draw_thick_line(&mut canvas, gx, icy + 2.0, gx + 4.0, icy - 2.0, 0.9, fg_prim);
+                    } else {
+                        crate::icons::draw_thick_line(&mut canvas, gx - 2.0, icy - 4.0, gx + 2.0, icy, 0.9, fg_prim);
+                        crate::icons::draw_thick_line(&mut canvas, gx + 2.0, icy, gx - 2.0, icy + 4.0, 0.9, fg_prim);
+                    }
+                    state.overlays.hit_regions.push((exp_rect, exp_act));
+                }
             }
-            for (idx, (name, status, on, act)) in rows.into_iter().enumerate() {
-                let iy = sub_y + 30 + idx as i32 * 32;
-                let item_rect = to_global(PAD + 6, iy, list_w - 12, 28);
-                let row_bg = if on {
-                    Some([accent[0], accent[1], accent[2], 54])
-                } else if rect_contains(item_rect, ptr_x, ptr_y) {
-                    Some(pill_hov)
+
+            // ---- Right column: Dark Mode (wide), then Layout + Minimize Effect ----
+            let tile_h = (GRID_H - GAP) / 2;
+            let dark = !state.panel.light_mode;
+            let dm_rect = to_global(right_x, grid_y, col_w, tile_h);
+            let dm_bg = if rect_contains(dm_rect, ptr_x, ptr_y) { pill_hov } else { pill_bg };
+            canvas.fill_rounded_rect_aa(right_x, grid_y, col_w, tile_h, 14, dm_bg);
+            let dcx = (right_x + 26) as f32;
+            let dcy = (grid_y + tile_h / 2) as f32;
+            canvas.fill_circle_aa(dcx, dcy, 15.0, if dark { accent_fill } else { pill_hov });
+            if dark {
+                crate::icons::draw_moon_glyph(&mut canvas, dcx, dcy, 0.95, on_accent);
+            } else {
+                crate::icons::draw_sun_glyph(&mut canvas, dcx, dcy, 0.95, fg_prim);
+            }
+            canvas.draw_text_bold_px(right_x + 50, grid_y + tile_h / 2 - 15, "Dark Mode", 12.5, fg_prim);
+            canvas.draw_text_px(right_x + 50, grid_y + tile_h / 2 + 1, if dark { "On" } else { "Off" }, 10.5, fg_sec);
+            state.overlays.hit_regions.push((dm_rect, OverlayClick::ControlToggleLightMode));
+
+            let small_w = (col_w - GAP) / 2;
+            let small_y = grid_y + tile_h + GAP;
+            let layout = state.workspaces.active_layout();
+            let layout_lbl = match layout {
+                crate::state::LayoutMode::Floating => "Floating",
+                crate::state::LayoutMode::MasterStack => "Stack",
+                crate::state::LayoutMode::Dwindle => "Dwindle",
+            };
+            let fx_lbl = match state.animations.minimize_effect {
+                crate::animation::MinimizeEffect::MagicLamp => "Genie",
+                crate::animation::MinimizeEffect::ScaleGlide => "Scale",
+                crate::animation::MinimizeEffect::Off => "Off",
+            };
+            let small_tiles = [
+                ("Layout", layout_lbl, state.workspaces.tiling_enabled(), OverlayClick::ControlToggleTiling),
+                (
+                    "Minimize",
+                    fx_lbl,
+                    state.animations.minimize_effect != crate::animation::MinimizeEffect::Off,
+                    OverlayClick::ControlCycleMinimize,
+                ),
+            ];
+            for (ti, (title, sub, active, act)) in small_tiles.into_iter().enumerate() {
+                let tx = right_x + ti as i32 * (small_w + GAP);
+                let t_rect = to_global(tx, small_y, small_w, tile_h);
+                let bg = if rect_contains(t_rect, ptr_x, ptr_y) { pill_hov } else { pill_bg };
+                canvas.fill_rounded_rect_aa(tx, small_y, small_w, tile_h, 14, bg);
+                let gcx = (tx + small_w / 2) as f32;
+                let gcy = (small_y + 20) as f32;
+                canvas.fill_circle_aa(gcx, gcy, 12.0, if active { accent_fill } else { pill_hov });
+                let gfg = if active { on_accent } else { fg_prim };
+                if ti == 0 {
+                    crate::icons::draw_tiling_glyph(&mut canvas, gcx, gcy, 0.85, gfg);
                 } else {
-                    None
+                    crate::icons::draw_sparkle_glyph(&mut canvas, gcx, gcy, 0.9, gfg);
+                }
+                let tw = canvas.measure_text_bold_px(title, 11.0);
+                canvas.draw_text_bold_px(tx + (small_w - tw) / 2, small_y + 37, title, 11.0, fg_prim);
+                let sw = canvas.measure_text_px(sub, 10.0);
+                canvas.draw_text_px(tx + (small_w - sw) / 2, small_y + 51, sub, 10.0, fg_sec);
+                state.overlays.hit_regions.push((t_rect, act));
+            }
+
+            // ---- Expanded Wi-Fi networks / Bluetooth devices (full width) ----
+            let mut y = grid_y + GRID_H + GAP;
+            if wifi_expanded || bt_expanded {
+                let sub_y = y;
+                let sub_h = extra_h - GAP;
+                let list_w = cc_w - PAD * 2;
+                canvas.fill_rounded_rect_aa(PAD, sub_y, list_w, sub_h, 14, pill_bg);
+                let header_txt = if wifi_expanded {
+                    &state.settings.wifi_status
+                } else {
+                    &state.settings.bt_status
                 };
-                if let Some(bg) = row_bg {
-                    canvas.fill_rounded_rect_aa(PAD + 6, iy, list_w - 12, 28, 8, bg);
+                let short_hdr = canvas.ellipsize(header_txt, 11.5, list_w - 24);
+                canvas.draw_text_px(PAD + 12, sub_y + 9, &short_hdr, 11.5, [accent[0], accent[1], accent[2], 245]);
+
+                let rows: Vec<(String, String, bool, OverlayClick)> = if wifi_expanded {
+                    state
+                        .settings
+                        .wifi_networks
+                        .iter()
+                        .take(5)
+                        .enumerate()
+                        .map(|(idx, net)| {
+                            let sig = if net.in_use { format!("{}% · Connected", net.signal) } else { format!("{}%", net.signal) };
+                            (net.ssid.clone(), sig, net.in_use, OverlayClick::ControlConnectWifi(idx))
+                        })
+                        .collect()
+                } else {
+                    state
+                        .settings
+                        .bt_devices
+                        .iter()
+                        .take(5)
+                        .enumerate()
+                        .map(|(idx, dev)| {
+                            let st = if dev.connected { "Connected" } else { "Connect" };
+                            (dev.name.clone(), st.to_string(), dev.connected, OverlayClick::ControlConnectBt(idx))
+                        })
+                        .collect()
+                };
+                if rows.is_empty() {
+                    let msg = if wifi_expanded { "Scanning for networks…" } else { "No paired devices" };
+                    canvas.draw_text_px(PAD + 12, sub_y + 36, msg, 11.5, fg_sec);
                 }
-                let sw = canvas.measure_text_px(&status, 11.0);
-                let name = canvas.ellipsize(&name, 12.0, list_w - 40 - sw);
-                canvas.draw_text_px(PAD + 16, iy + 7, &name, 12.0, fg_prim);
-                canvas.draw_text_px(PAD + list_w - 16 - sw, iy + 8, &status, 11.0, fg_sec);
-                state.overlays.hit_regions.push((item_rect, act));
+                for (idx, (name, status, on, act)) in rows.into_iter().enumerate() {
+                    let iy = sub_y + 30 + idx as i32 * 32;
+                    let item_rect = to_global(PAD + 6, iy, list_w - 12, 28);
+                    let row_bg = if on {
+                        Some([accent[0], accent[1], accent[2], 54])
+                    } else if rect_contains(item_rect, ptr_x, ptr_y) {
+                        Some(pill_hov)
+                    } else {
+                        None
+                    };
+                    if let Some(bg) = row_bg {
+                        canvas.fill_rounded_rect_aa(PAD + 6, iy, list_w - 12, 28, 8, bg);
+                    }
+                    let sw = canvas.measure_text_px(&status, 11.0);
+                    let name = canvas.ellipsize(&name, 12.0, list_w - 40 - sw);
+                    canvas.draw_text_px(PAD + 16, iy + 7, &name, 12.0, fg_prim);
+                    canvas.draw_text_px(PAD + list_w - 16 - sw, iy + 8, &status, 11.0, fg_sec);
+                    state.overlays.hit_regions.push((item_rect, act));
+                }
+                y += extra_h;
             }
-            y += extra_h;
-        }
 
-        // ---- Full-width sliders: Display (brightness) and Sound (volume) ----
-        let slider_card = |canvas: &mut Canvas, y: i32, title: &str, value: &str| {
-            canvas.fill_rounded_rect_aa(PAD, y, cc_w - PAD * 2, SLIDER_H, 14, pill_bg);
-            canvas.draw_text_bold_px(PAD + 14, y + 10, title, 12.5, fg_prim);
-            let vw = canvas.measure_text_px(value, 11.0);
-            canvas.draw_text_px(cc_w - PAD - 14 - vw, y + 11, value, 11.0, fg_sec);
-        };
-        // Track geometry shared by both sliders: thick macOS track with the glyph inside its left end.
-        let track_x = PAD + 14;
-        let track_w = cc_w - PAD * 2 - 28;
-        let track_h = 22;
-        let draw_track = |canvas: &mut Canvas, ty: i32, frac: f32| {
-            canvas.fill_rounded_rect_aa(track_x, ty, track_w, track_h, track_h / 2, pill_hov);
-            let fill_w = ((track_w as f32 * frac.clamp(0.0, 1.0)).round() as i32).max(track_h);
-            canvas.fill_rounded_rect_aa(track_x, ty, fill_w, track_h, track_h / 2, [248, 250, 255, 235]);
-        };
-        let glyph_on_track = [70, 74, 92, 255];
+            // ---- Full-width sliders: Display (brightness) and Sound (volume) ----
+            let slider_card = |canvas: &mut Canvas, y: i32, title: &str, value: &str| {
+                canvas.fill_rounded_rect_aa(PAD, y, cc_w - PAD * 2, SLIDER_H, 14, pill_bg);
+                canvas.draw_text_bold_px(PAD + 14, y + 10, title, 12.5, fg_prim);
+                let vw = canvas.measure_text_px(value, 11.0);
+                canvas.draw_text_px(cc_w - PAD - 14 - vw, y + 11, value, 11.0, fg_sec);
+            };
+            // Track geometry shared by both sliders: thick macOS track with the glyph inside its left end.
+            let track_x = PAD + 14;
+            let track_w = cc_w - PAD * 2 - 28;
+            let track_h = 22;
+            let draw_track = |canvas: &mut Canvas, ty: i32, frac: f32| {
+                canvas.fill_rounded_rect_aa(track_x, ty, track_w, track_h, track_h / 2, pill_hov);
+                let fill_w = ((track_w as f32 * frac.clamp(0.0, 1.0)).round() as i32).max(track_h);
+                canvas.fill_rounded_rect_aa(track_x, ty, fill_w, track_h, track_h / 2, [248, 250, 255, 235]);
+            };
+            let glyph_on_track = [70, 74, 92, 255];
 
-        slider_card(&mut canvas, y, "Display", &format!("{}%", state.panel.brightness_percent));
-        let b_ty = y + 30;
-        draw_track(&mut canvas, b_ty, state.panel.brightness_percent as f32 / 100.0);
-        crate::icons::draw_sun_glyph(&mut canvas, (track_x + 12) as f32, (b_ty + track_h / 2) as f32, 0.72, glyph_on_track);
-        state.overlays.cc_brightness_track = Some(to_global(track_x, b_ty - 6, track_w, track_h + 12));
-        y += SLIDER_H + GAP;
+            slider_card(&mut canvas, y, "Display", &format!("{}%", state.panel.brightness_percent));
+            let b_ty = y + 30;
+            draw_track(&mut canvas, b_ty, state.panel.brightness_percent as f32 / 100.0);
+            crate::icons::draw_sun_glyph(&mut canvas, (track_x + 12) as f32, (b_ty + track_h / 2) as f32, 0.72, glyph_on_track);
+            state.overlays.cc_brightness_track = Some(to_global(track_x, b_ty - 6, track_w, track_h + 12));
+            y += SLIDER_H + GAP;
 
-        let vol_val = if state.panel.volume_muted {
-            "Muted".to_string()
-        } else {
-            format!("{}%", state.panel.volume_percent)
-        };
-        slider_card(&mut canvas, y, "Sound", &vol_val);
-        let v_ty = y + 30;
-        let vol_frac = if state.panel.volume_muted { 0.0 } else { state.panel.volume_percent as f32 / 100.0 };
-        draw_track(&mut canvas, v_ty, vol_frac);
-        crate::icons::draw_speaker_glyph(
-            &mut canvas,
-            (track_x + 6) as f32,
-            (v_ty + track_h / 2) as f32,
-            state.panel.volume_muted,
-            0.72,
-            glyph_on_track,
-        );
-        state.overlays.cc_volume_track = Some(to_global(track_x, v_ty - 6, track_w, track_h + 12));
-        y += SLIDER_H + GAP;
+            let vol_val = if state.panel.volume_muted {
+                "Muted".to_string()
+            } else {
+                format!("{}%", state.panel.volume_percent)
+            };
+            slider_card(&mut canvas, y, "Sound", &vol_val);
+            let v_ty = y + 30;
+            let vol_frac = if state.panel.volume_muted { 0.0 } else { state.panel.volume_percent as f32 / 100.0 };
+            draw_track(&mut canvas, v_ty, vol_frac);
+            crate::icons::draw_speaker_glyph(
+                &mut canvas,
+                (track_x + 6) as f32,
+                (v_ty + track_h / 2) as f32,
+                state.panel.volume_muted,
+                0.72,
+                glyph_on_track,
+            );
+            state.overlays.cc_volume_track = Some(to_global(track_x, v_ty - 6, track_w, track_h + 12));
+            y += SLIDER_H + GAP;
 
-        // ---- System Settings shortcut ----
-        let set_rect = to_global(PAD, y, cc_w - PAD * 2, SETTINGS_ROW_H);
-        let set_bg = if rect_contains(set_rect, ptr_x, ptr_y) { pill_hov } else { pill_bg };
-        canvas.fill_rounded_rect_aa(PAD, y, cc_w - PAD * 2, SETTINGS_ROW_H, 12, set_bg);
-        crate::icons::draw_gear_glyph(&mut canvas, (PAD + 22) as f32, (y + SETTINGS_ROW_H / 2) as f32, 0.9, fg_prim);
-        canvas.draw_text_px(PAD + 42, y + SETTINGS_ROW_H / 2 - 7, "System Settings…", 12.5, fg_prim);
-        let chx = (cc_w - PAD - 18) as f32;
-        let chy = (y + SETTINGS_ROW_H / 2) as f32;
-        crate::icons::draw_thick_line(&mut canvas, chx - 2.0, chy - 4.0, chx + 2.0, chy, 0.9, fg_sec);
-        crate::icons::draw_thick_line(&mut canvas, chx + 2.0, chy, chx - 2.0, chy + 4.0, 0.9, fg_sec);
-        state.overlays.hit_regions.push((set_rect, OverlayClick::ControlOpenSettings));
+            // ---- System Settings shortcut ----
+            let set_rect = to_global(PAD, y, cc_w - PAD * 2, SETTINGS_ROW_H);
+            let set_bg = if rect_contains(set_rect, ptr_x, ptr_y) { pill_hov } else { pill_bg };
+            canvas.fill_rounded_rect_aa(PAD, y, cc_w - PAD * 2, SETTINGS_ROW_H, 12, set_bg);
+            crate::icons::draw_gear_glyph(&mut canvas, (PAD + 22) as f32, (y + SETTINGS_ROW_H / 2) as f32, 0.9, fg_prim);
+            canvas.draw_text_px(PAD + 42, y + SETTINGS_ROW_H / 2 - 7, "System Settings…", 12.5, fg_prim);
+            let chx = (cc_w - PAD - 18) as f32;
+            let chy = (y + SETTINGS_ROW_H / 2) as f32;
+            crate::icons::draw_thick_line(&mut canvas, chx - 2.0, chy - 4.0, chx + 2.0, chy, 0.9, fg_sec);
+            crate::icons::draw_thick_line(&mut canvas, chx + 2.0, chy, chx - 2.0, chy + 4.0, 0.9, fg_sec);
+            state.overlays.hit_regions.push((set_rect, OverlayClick::ControlOpenSettings));
 
-        // Genie-open animation emerges from the menu bar Control Center icon.
-        let anchor_x = state
-            .panel
-            .topbar_cc_anchor_x
-            .map(|ax| ax - output_geo.loc.x - cc_x)
-            .unwrap_or(cc_w - 150)
-            .clamp(24, cc_w - 24);
-
-        let anim_t = state.animations.control_center_open_anim;
-        if state.animations.enabled && anim_t < 0.995 {
-            if let Some(elem) = crate::animation::render_topbar_genie_canvas(
-                &canvas.pixels,
+            let (anchor_x, anchor_y) = topbar_anchor(state, output_geo, state.panel.topbar_cc_anchor_x, cc_x + cc_w - 150);
+            Some(crate::popover::PopoverFrame::new(
+                std::mem::take(&mut canvas.pixels),
                 cc_w,
                 cc_h,
-                Point::from((cc_x, cc_y)),
+                (cc_x, cc_y),
                 anchor_x,
-                anim_t,
-                renderer,
-                scale,
-            ) {
-                elements.push(elem);
-                let (bd_rect, bd_alpha) = crate::render::animated_topbar_backdrop_rect(
-                    Rectangle::new((cc_x, cc_y).into(), (cc_w, cc_h).into()),
-                    anchor_x,
-                    anim_t,
-                );
-                if let Some(sh) = crate::render::panel_backdrop_element(
-                    state,
-                    renderer,
-                    output,
-                    scale,
-                    "control_center",
-                    bd_rect,
-                    18.0,
-                    bd_alpha,
-                ) {
-                    elements.push(sh);
-                }
-            }
-        } else if let Some(elem) = upload_canvas(&canvas, (cc_x, cc_y), renderer, scale) {
-            elements.push(elem);
-            if let Some(sh) = crate::render::panel_backdrop_element(
-                state,
-                renderer,
-                output,
-                scale,
-                "control_center",
-                Rectangle::new((cc_x, cc_y).into(), (cc_w, cc_h).into()),
+                anchor_y,
                 18.0,
-                1.0,
-            ) {
-                elements.push(sh);
-            }
-        }
+            ))
+        } else {
+            None
+        };
+        let anim_t = state.animations.control_center_open_anim;
+        elements.extend(crate::popover::topbar_popover_elements(
+            state,
+            renderer,
+            output,
+            scale,
+            "control_center",
+            popover_frame,
+            anim_t,
+        ));
     }
 
     // 7. Active Toast Notifications in Top-Right Corner
@@ -3183,6 +2825,22 @@ pub fn render_desktop_icons(
         if let Some(elem) = upload_canvas(&canvas, (ix, iy), renderer, scale) {
             elements.push(elem);
         }
+
+        // Frosted squircle glass tile behind the icon artwork. It samples the blurred *desktop
+        // backdrop* (wallpaper only), never the icon layer, and its uniform padded silhouette
+        // covers every transparent gap of the icon, so no blur ghosting can appear inside it.
+        let (tile_off, tile_size) = if is_dragged { ((10, -6), 70) } else { ((13, -3), 64) };
+        let tile_rect = Rectangle::new((ix + tile_off.0, iy + tile_off.1).into(), (tile_size, tile_size).into());
+        let (tint_alpha, edge_alpha) = if is_selected { (0.20, 0.42) } else { (0.10, 0.24) };
+        let tint = if is_selected { [120, 170, 255] } else { [255, 255, 255] };
+        if !state.panel.desktop_icon_glass {
+            continue;
+        }
+        if let Some(tile) =
+            crate::blur::desktop_tile_element(renderer, output, scale, tile_rect, tint, tint_alpha, edge_alpha, 1.0)
+        {
+            elements.push(tile);
+        }
     }
 
     // Inline "New Folder" icon + editable name input field
@@ -3252,6 +2910,23 @@ fn draw_soft_icon_shadow(canvas: &mut Canvas, x: i32, y: i32, size: i32, lift: i
             [0, 0, 0, alpha],
         );
     }
+}
+
+/// Output-local anchor point of a menu bar button for a popover's Magic Lamp: the button center x
+/// (`global_x`, falling back to `fallback_local_x`) and the bar edge facing the popover.
+fn topbar_anchor(
+    state: &OkayState,
+    output_geo: Rectangle<i32, Logical>,
+    global_x: Option<i32>,
+    fallback_local_x: i32,
+) -> (i32, i32) {
+    let x = global_x.map(|gx| gx - output_geo.loc.x).unwrap_or(fallback_local_x);
+    let y = if state.panel.dock_mode || state.panel.panel_top {
+        state.panel.topbar_h() - 3
+    } else {
+        output_geo.size.h - 33
+    };
+    (x, y)
 }
 
 fn upload_canvas(

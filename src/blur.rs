@@ -86,6 +86,8 @@ uniform float u_radius;
 uniform vec3 u_tint;
 uniform float u_tint_alpha;
 uniform float u_edge_alpha;
+uniform float u_squircle;
+uniform float u_sheen;
 #ifdef EXTERNAL
 uniform samplerExternalOES tex;
 #else
@@ -97,10 +99,19 @@ float sdRoundedBox(vec2 p, vec2 b, float r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 
+// Approximate signed distance (px) to a superellipse |x|^5 + |y|^5 = 1 (Apple-style squircle).
+float sdSquircle(vec2 p, vec2 b) {
+    vec2 q = abs(p) / max(b, vec2(1.0));
+    float f = pow(pow(q.x, 5.0) + pow(q.y, 5.0), 0.2);
+    return (f - 1.0) * min(b.x, b.y);
+}
+
 void main() {
     vec2 local_uv = clamp(v_coords, vec2(0.0), vec2(1.0));
     vec2 px = local_uv * u_size;
-    float d = sdRoundedBox(px - u_size * 0.5, u_size * 0.5, u_radius);
+    float d = u_squircle > 0.5
+        ? sdSquircle(px - u_size * 0.5, u_size * 0.5)
+        : sdRoundedBox(px - u_size * 0.5, u_size * 0.5, u_radius);
     float mask = 1.0 - smoothstep(-0.75, 0.75, d);
     if (mask <= 0.001) {
         discard;
@@ -123,7 +134,8 @@ void main() {
     // Lighter frosted glass tint so background colors & shapes show through cleanly
     vec3 col = mix(blurred_color, u_tint, u_tint_alpha);
 
-    // Crisp 1px bright border on the SDF perimeter
+    // Soft top-down specular sheen (glass tiles), then a crisp 1px bright border on the SDF perimeter
+    col = mix(col, vec3(1.0), u_sheen * (1.0 - local_uv.y) * (1.0 - local_uv.y));
     float edge = (1.0 - smoothstep(0.0, 1.05, abs(d + 0.5))) * u_edge_alpha;
     col = mix(col, vec3(1.0), edge);
 
@@ -168,9 +180,22 @@ impl OutputBlurState {
     }
 }
 
+/// Blurred *desktop backdrop* (wallpaper + background layer-shell surfaces only) of one output.
+/// Desktop icon glass tiles sample this instead of the full scene blur, so an icon's own pixels
+/// (or a neighbour's) never bleed into its tile through transparent cut-outs.
+struct DesktopBackdropState {
+    key: u64,
+    phys_size: Size<i32, Physical>,
+    logical_size: Size<i32, Logical>,
+    pyramid: Option<BlurPyramid>,
+    blurred_tex: Option<GlesTexture>,
+    captured_at: std::time::Instant,
+}
+
 thread_local! {
     static BLUR_SHADERS: RefCell<Option<BlurShaders>> = const { RefCell::new(None) };
     static BLUR_STATE: RefCell<HashMap<String, OutputBlurState>> = RefCell::new(HashMap::new());
+    static DESKTOP_BACKDROP: RefCell<HashMap<String, DesktopBackdropState>> = RefCell::new(HashMap::new());
 }
 
 fn ensure_shaders(renderer: &mut GlesRenderer) -> Option<(GlesTexProgram, GlesTexProgram, GlesTexProgram)> {
@@ -214,6 +239,8 @@ fn ensure_shaders(renderer: &mut GlesRenderer) -> Option<(GlesTexProgram, GlesTe
                     UniformName::new("u_tint", UniformType::_3f),
                     UniformName::new("u_tint_alpha", UniformType::_1f),
                     UniformName::new("u_edge_alpha", UniformType::_1f),
+                    UniformName::new("u_squircle", UniformType::_1f),
+                    UniformName::new("u_sheen", UniformType::_1f),
                 ],
             ) {
                 Ok(p) => p,
@@ -532,6 +559,211 @@ pub fn blur_panel_element(
             Uniform::new("u_tint", tint),
             Uniform::new("u_tint_alpha", tint_alpha),
             Uniform::new("u_edge_alpha", edge_alpha),
+            Uniform::new("u_squircle", 0.0f32),
+            Uniform::new("u_sheen", 0.0f32),
+        ],
+    )))
+}
+
+/// Re-blurs the desktop backdrop of `output` when `key` (wallpaper revision + background layer
+/// set) or the output size changed, or — if `live` (animated background layers present) — at
+/// most every 500 ms. Static wallpapers are blurred exactly once.
+pub fn update_desktop_backdrop(
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    scale: Scale<f64>,
+    backdrop_elements: &[OkayRenderElements],
+    key: u64,
+    live: bool,
+    clear_color: Color32F,
+) {
+    let Some(mode) = output.current_mode() else {
+        return;
+    };
+    let phys_size = mode.size;
+    let logical_size: Size<i32, Logical> = phys_size.to_f64().to_logical(scale).to_i32_round();
+    if phys_size.w <= 0 || phys_size.h <= 0 || logical_size.w <= 0 || logical_size.h <= 0 {
+        return;
+    }
+    let Some((down_prog, up_prog, _)) = ensure_shaders(renderer) else {
+        return;
+    };
+    let out_name = output.name();
+    DESKTOP_BACKDROP.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let stale = match map.get(&out_name) {
+            Some(st) => {
+                st.key != key
+                    || st.phys_size != phys_size
+                    || st.blurred_tex.is_none()
+                    || (live && st.captured_at.elapsed() >= std::time::Duration::from_millis(500))
+            }
+            None => true,
+        };
+        if !stale {
+            return;
+        }
+        let entry = map.entry(out_name).or_insert_with(|| DesktopBackdropState {
+            key,
+            phys_size,
+            logical_size,
+            pyramid: None,
+            blurred_tex: None,
+            captured_at: std::time::Instant::now(),
+        });
+        if entry.phys_size != phys_size || entry.pyramid.is_none() {
+            entry.pyramid = create_pyramid(renderer, phys_size);
+        }
+        entry.key = key;
+        entry.phys_size = phys_size;
+        entry.logical_size = logical_size;
+        entry.captured_at = std::time::Instant::now();
+        let Some(pyramid) = entry.pyramid.as_mut() else {
+            return;
+        };
+        if run_dual_kawase_passes(renderer, pyramid, &down_prog, &up_prog, backdrop_elements, scale, clear_color).is_some() {
+            entry.blurred_tex = Some(pyramid.tex_half_b.clone());
+        } else {
+            entry.blurred_tex = None;
+            tracing::error!("Desktop backdrop blur pass failed for output");
+        }
+    });
+}
+
+/// Frosted squircle glass tile for a desktop icon at `rect` (output-local logical), sampling the
+/// blurred desktop backdrop from [`update_desktop_backdrop`].
+#[allow(clippy::too_many_arguments)]
+pub fn desktop_tile_element(
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    scale: Scale<f64>,
+    rect: Rectangle<i32, Logical>,
+    tint_rgb: [u8; 3],
+    tint_alpha: f32,
+    edge_alpha: f32,
+    alpha: f32,
+) -> Option<OkayRenderElements> {
+    let radius = rect.size.w.min(rect.size.h) as f32 * 0.25;
+    backdrop_shape_element(renderer, output, scale, rect, radius, true, 0.10, tint_rgb, tint_alpha, edge_alpha, alpha)
+}
+
+/// Frosted wallpaper behind a translucent window (rounded rectangle, no tint/sheen —
+/// the client draws its own tint). Uses the cached desktop backdrop blur.
+pub fn window_backdrop_element(
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    scale: Scale<f64>,
+    rect: Rectangle<i32, Logical>,
+    radius: f32,
+    alpha: f32,
+) -> Option<OkayRenderElements> {
+    backdrop_shape_element(renderer, output, scale, rect, radius, false, 0.0, [0, 0, 0], 0.0, 0.0, alpha)
+}
+
+/// Whether okay-term asks for blur-behind (`[background] mode = "blur"`, the default),
+/// read from its config with a 1 s mtime-checked cache.
+pub fn okay_term_wants_blur() -> bool {
+    use std::time::{Instant, SystemTime};
+    thread_local! {
+        static CACHE: RefCell<(Option<Instant>, Option<SystemTime>, bool)> = const { RefCell::new((None, None, true)) };
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0.is_some_and(|t| t.elapsed().as_millis() < 1000) {
+            return c.2;
+        }
+        c.0 = Some(Instant::now());
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+        let Some(path) = base.map(|b| b.join("okay-term/config.toml")) else { return c.2 };
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if mtime == c.1 && mtime.is_some() {
+            return c.2;
+        }
+        c.1 = mtime;
+        c.2 = match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let mut section = String::new();
+                let mut mode = None;
+                for line in text.lines() {
+                    let line = line.split('#').next().unwrap_or("").trim();
+                    if line.starts_with('[') {
+                        section = line.trim_matches(['[', ']']).trim().to_string();
+                    } else if section == "background" {
+                        if let Some((k, v)) = line.split_once('=') {
+                            if k.trim() == "mode" {
+                                mode = Some(v.trim().trim_matches('"').to_string());
+                            }
+                        }
+                    }
+                }
+                mode.map(|m| m == "blur").unwrap_or(true)
+            }
+            Err(_) => true,
+        };
+        c.2
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backdrop_shape_element(
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    scale: Scale<f64>,
+    rect: Rectangle<i32, Logical>,
+    radius: f32,
+    squircle: bool,
+    sheen: f32,
+    tint_rgb: [u8; 3],
+    tint_alpha: f32,
+    edge_alpha: f32,
+    alpha: f32,
+) -> Option<OkayRenderElements> {
+    if rect.size.w <= 0 || rect.size.h <= 0 || alpha <= 0.005 {
+        return None;
+    }
+    let (_, _, composite_prog) = ensure_shaders(renderer)?;
+    let out_name = output.name();
+    let (tex, half_size, out_logical) = DESKTOP_BACKDROP.with(|cell| {
+        let map = cell.borrow();
+        let entry = map.get(&out_name)?;
+        Some((entry.blurred_tex.clone()?, entry.pyramid.as_ref()?.half_size, entry.logical_size))
+    })?;
+    let src_rect: Rectangle<f64, Logical> =
+        Rectangle::from_size(Size::from((half_size.w.max(1) as f64, half_size.h.max(1) as f64)));
+    let tex_elem = TextureRenderElement::from_texture_with_damage(
+        Id::new(),
+        renderer.context_id(),
+        rect.loc.to_f64().to_physical(scale),
+        tex,
+        1,
+        Transform::Normal,
+        Some(alpha),
+        Some(src_rect),
+        Some(rect.size),
+        None,
+        DamageSnapshot::empty(),
+        Kind::Unspecified,
+    );
+    Some(OkayRenderElements::TexShader(TextureShaderElement::new(
+        tex_elem,
+        composite_prog,
+        vec![
+            Uniform::new("u_pos", [rect.loc.x as f32, rect.loc.y as f32]),
+            Uniform::new("u_size", [rect.size.w as f32, rect.size.h as f32]),
+            Uniform::new("u_out_size", [out_logical.w as f32, out_logical.h as f32]),
+            Uniform::new("u_texel_step", [1.0 / half_size.w.max(1) as f32, 1.0 / half_size.h.max(1) as f32]),
+            Uniform::new("u_radius", radius),
+            Uniform::new(
+                "u_tint",
+                [tint_rgb[0] as f32 / 255.0, tint_rgb[1] as f32 / 255.0, tint_rgb[2] as f32 / 255.0],
+            ),
+            Uniform::new("u_tint_alpha", tint_alpha),
+            Uniform::new("u_edge_alpha", edge_alpha),
+            Uniform::new("u_squircle", if squircle { 1.0f32 } else { 0.0 }),
+            Uniform::new("u_sheen", sheen),
         ],
     )))
 }

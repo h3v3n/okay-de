@@ -1,0 +1,21 @@
+[Desktop Entry]
+Name=Terminal
+GenericName=Terminal Emulator
+Comment=GPU-accelerated terminal with blur, gliding cursor and typing effects (OKay DE)
+Exec=okay-term
+TryExec=okay-term
+Icon=utilities-terminal
+Type=Application
+Terminal=false
+StartupWMClass=okay-term
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;cli;
+Actions=new-window;settings;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=okay-term
+
+[Desktop Action settings]
+Name=Terminal Settings
+Exec=okay-term --settings

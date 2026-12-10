@@ -262,8 +262,11 @@ pub fn process_pending_screencopies(
         return;
     }
 
+    // Never bake the pointer or a previous screenshot's floating thumbnail into the capture.
+    state.capturing_screenshot = true;
     let elements: Vec<OkayRenderElements> =
         crate::render::collect_output_elements(state, renderer, output, scale);
+    state.capturing_screenshot = false;
     let clear_color = Color32F::from(state.theme.background_color);
 
     let buf_size: Size<i32, BufferCoords> = (out_size.w, out_size.h).into();
@@ -432,6 +435,16 @@ pub fn capture_native_screenshot(
             dst_row[i + 3] = 255;
         }
     }
+
+    let out_logical: Size<i32, Logical> = out_size.to_f64().to_logical(scale).to_i32_round();
+    let local_src: Rectangle<i32, Logical> = match region_opt {
+        Some(r) => {
+            let og = state.space.output_geometry(output).map(|g| g.loc).unwrap_or_default();
+            Rectangle::new(r.loc - og, r.size)
+        }
+        None => Rectangle::from_size(out_logical),
+    };
+    crate::screenshot::begin_preview(state, output, path.clone(), &rgba, w, h, local_src);
 
     crate::worker::dispatch(crate::worker::WorkerRequest::SaveRgbaPng {
         path,

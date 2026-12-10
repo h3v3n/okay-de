@@ -6,6 +6,13 @@ mod icons;
 mod input;
 mod overlays;
 mod panel;
+mod popover;
+mod icon_set;
+mod mimeapps;
+mod context_menu;
+mod cursors;
+mod keychord;
+mod screenshot;
 mod render;
 mod screencopy;
 mod settings;
@@ -121,6 +128,20 @@ fn install_panic_hook() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `okay-de --export-cursor-pack <dir>`: write the built-in vector cursor pack and exit.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--export-icon-theme") {
+        let dir = args.get(i + 1).map(std::path::PathBuf::from).unwrap_or_else(|| "icons/okay-icons".into());
+        let n = crate::icon_set::export_theme(&dir)?;
+        println!("Exported {n} icons to {}", dir.display());
+        return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--export-cursor-pack") {
+        let dir = args.get(i + 1).map(std::path::PathBuf::from).unwrap_or_else(|| "cursors/packs/macOS".into());
+        crate::cursors::export_builtin_pack(&dir)?;
+        println!("Exported the built-in cursor pack to {}", dir.display());
+        return Ok(());
+    }
     install_panic_hook();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -138,7 +159,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::set_var("QT_QPA_PLATFORMTHEME", "gtk3");
     }
     if std::env::var_os("XCURSOR_THEME").is_none() {
-        std::env::set_var("XCURSOR_THEME", "okay-cursors");
+        std::env::set_var("XCURSOR_THEME", crate::cursors::ACTIVE_THEME);
     }
     if std::env::var_os("XCURSOR_SIZE").is_none() {
         std::env::set_var("XCURSOR_SIZE", "24");
@@ -212,6 +233,8 @@ fn init_wayland_loop() -> Result<
         })?;
 
     let state = OkayState::new(&display, event_loop.get_signal(), socket_name);
+    crate::cursors::ensure_builtin_pack_installed();
+    crate::cursors::apply_prefs(&state.panel, true);
 
     Ok((event_loop, display, state))
 }

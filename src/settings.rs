@@ -41,6 +41,7 @@ const SIDEBAR_ROW_H: i32 = 30;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Appearance,
+    Personalization,
     Displays,
     Network,
     Bluetooth,
@@ -54,8 +55,9 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Appearance,
+        Self::Personalization,
         Self::Displays,
         Self::Network,
         Self::Bluetooth,
@@ -71,6 +73,7 @@ impl SettingsTab {
     fn title(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
+            Self::Personalization => "Personalization",
             Self::Displays => "Displays",
             Self::Network => "Wi-Fi",
             Self::Bluetooth => "Bluetooth",
@@ -88,6 +91,7 @@ impl SettingsTab {
         use crate::icons::SettingsGlyph as G;
         match self {
             Self::Appearance => G::Appearance,
+            Self::Personalization => G::Personalization,
             Self::Displays => G::Displays,
             Self::Network => G::Network,
             Self::Bluetooth => G::Bluetooth,
@@ -131,6 +135,9 @@ pub struct SystemInfoSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SliderKind {
+    CursorHue,
+    CursorSat,
+    CursorBright,
     OutputVol,
     MicVol,
     PointerSpeed,
@@ -138,9 +145,34 @@ enum SliderKind {
     DockIconSize,
 }
 
+/// Rebindable global shortcuts (Settings -> Personalization -> Screenshots).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutSlot {
+    ScreenshotFull,
+    ScreenshotArea,
+}
+
+impl ShortcutSlot {
+    fn default_chord(self) -> &'static str {
+        match self {
+            Self::ScreenshotFull => "Print",
+            Self::ScreenshotArea => "Super+Shift+S",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum SettingsAction {
     CloseWindow,
+    CycleCursorPack(i32),
+    OpenCursorPacksFolder,
+    SetCursorVariant(&'static str),
+    AdjustCursorHsv(usize, f32),
+    AdjustCursorSize(i32),
+    RecordShortcut(ShortcutSlot),
+    ResetShortcut(ShortcutSlot),
+    ToggleTopbarScreenshot,
+    ToggleIconGlass,
     SelectTab(SettingsTab),
     TogglePanelPosition,
     ToggleShowWorkspaces,
@@ -242,6 +274,15 @@ pub struct SettingsState {
     pub update_status: String,
     pub adshield_domain_input: String,
     pub adshield_input_focused: bool,
+    /// Shortcut slot waiting for the next key chord.
+    pub recording_shortcut: Option<ShortcutSlot>,
+    /// Cursor packs found on disk (refreshed when the Personalization tab opens).
+    cursor_packs: Vec<crate::cursors::PackInfo>,
+    /// HSV of the custom cursor color (kept separately so hue survives grey/black picks).
+    cursor_hsv: Option<[f32; 3]>,
+    /// Cached cursor preview images: (look key, shape) -> straight RGBA.
+    cursor_previews: Vec<(String, Vec<u8>)>,
+    cursor_previews_key: String,
     hit_regions: Vec<(Rectangle<i32, Logical>, SettingsAction)>,
 }
 
@@ -277,6 +318,11 @@ impl Default for SettingsState {
             update_status: "Check GitHub (h3v3n/okay-de) for updates".to_string(),
             adshield_domain_input: String::new(),
             adshield_input_focused: false,
+            recording_shortcut: None,
+            cursor_packs: Vec::new(),
+            cursor_hsv: None,
+            cursor_previews: Vec::new(),
+            cursor_previews_key: String::new(),
             hit_regions: Vec::new(),
         };
         s
@@ -348,6 +394,79 @@ impl SettingsState {
     }
 }
 
+/// Current HSV of the custom cursor color.
+fn cursor_hsv(state: &mut OkayState) -> [f32; 3] {
+    *state.settings.cursor_hsv.get_or_insert_with(|| rgb_to_hsv(state.panel.cursor_custom_rgb))
+}
+
+/// Stores a new custom cursor color: the compositor pointer updates in real time; `commit`
+/// also saves the config and regenerates the client theme (otherwise done on slider release).
+fn set_cursor_hsv(state: &mut OkayState, hsv: [f32; 3], commit: bool) {
+    state.settings.cursor_hsv = Some(hsv);
+    state.panel.cursor_custom_rgb = hsv_to_rgb(hsv);
+    state.panel.cursor_variant = "custom".to_string();
+    if commit {
+        crate::cursors::apply_prefs(&state.panel, false);
+        save_all_prefs(state);
+    } else {
+        crate::cursors::preview_prefs(&state.panel);
+    }
+}
+
+fn rgb_to_hsv(c: [u8; 3]) -> [f32; 3] {
+    let (r, g, b) = (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d <= f32::EPSILON {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    [h, if max <= 0.0 { 0.0 } else { d / max }, max]
+}
+
+fn hsv_to_rgb(hsv: [f32; 3]) -> [u8; 3] {
+    let (h, s, v) = (hsv[0].rem_euclid(360.0), hsv[1].clamp(0.0, 1.0), hsv[2].clamp(0.0, 1.0));
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [((r + m) * 255.0).round() as u8, ((g + m) * 255.0).round() as u8, ((b + m) * 255.0).round() as u8]
+}
+
+/// Completes (or cancels with `None`) recording a shortcut for `slot`. A chord already used by
+/// the other screenshot slot is swapped so both stay unique.
+pub fn finish_shortcut_recording(state: &mut OkayState, slot: ShortcutSlot, chord: Option<String>) {
+    state.settings.recording_shortcut = None;
+    let Some(chord) = chord else {
+        return;
+    };
+    if crate::keychord::KeyChord::parse(&chord).is_none() {
+        return;
+    }
+    let (own, other) = match slot {
+        ShortcutSlot::ScreenshotFull => (&mut state.panel.screenshot_full_keys, &mut state.panel.screenshot_area_keys),
+        ShortcutSlot::ScreenshotArea => (&mut state.panel.screenshot_area_keys, &mut state.panel.screenshot_full_keys),
+    };
+    if other.eq_ignore_ascii_case(&chord) {
+        *other = own.clone();
+    }
+    *own = chord;
+    save_all_prefs(state);
+}
+
 fn save_all_prefs(state: &OkayState) {
     state.panel.save_full_config(
         state.pointer_sensitivity,
@@ -362,6 +481,16 @@ fn save_all_prefs(state: &OkayState) {
 fn apply_slider_value(state: &mut OkayState, kind: SliderKind, track: Rectangle<i32, Logical>, px: i32) {
     let ratio = ((px - track.loc.x) as f64 / track.size.w.max(1) as f64).clamp(0.0, 1.0);
     match kind {
+        SliderKind::CursorHue | SliderKind::CursorSat | SliderKind::CursorBright => {
+            let idx = match kind {
+                SliderKind::CursorHue => 0,
+                SliderKind::CursorSat => 1,
+                _ => 2,
+            };
+            let mut hsv = cursor_hsv(state);
+            hsv[idx] = if idx == 0 { ratio as f32 * 360.0 } else { ratio as f32 };
+            set_cursor_hsv(state, hsv, false);
+        }
         SliderKind::OutputVol => {
             let pct = (ratio * 100.0).round() as i32;
             state.panel.set_volume(pct);
@@ -413,6 +542,11 @@ pub fn handle_settings_motion(state: &mut OkayState, pos: Point<f64, Logical>) -
 /// Releases any active settings window or slider drag on mouse button release.
 pub fn handle_settings_release(state: &mut OkayState) -> bool {
     if let Some((kind, _)) = state.settings.dragging_slider.take() {
+        if matches!(kind, SliderKind::CursorHue | SliderKind::CursorSat | SliderKind::CursorBright) {
+            save_all_prefs(state);
+            crate::cursors::apply_prefs(&state.panel, true);
+            return true;
+        }
         if matches!(
             kind,
             SliderKind::PointerSpeed | SliderKind::TopbarHeight | SliderKind::DockIconSize
@@ -470,11 +604,65 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
             SettingsAction::CloseWindow => {
                 state.settings.open = false;
                 state.settings.dragging = None;
+                state.settings.recording_shortcut = None;
+            }
+            SettingsAction::CycleCursorPack(dir) => {
+                let packs = &state.settings.cursor_packs;
+                if !packs.is_empty() {
+                    let cur = packs.iter().position(|p| p.name.eq_ignore_ascii_case(&state.panel.cursor_pack)).unwrap_or(0) as i32;
+                    let next = (cur + dir).rem_euclid(packs.len() as i32) as usize;
+                    state.panel.cursor_pack = packs[next].name.clone();
+                    crate::cursors::apply_prefs(&state.panel, false);
+                    save_all_prefs(state);
+                }
+            }
+            SettingsAction::OpenCursorPacksFolder => {
+                if let Some(dir) = crate::cursors::user_packs_dir() {
+                    let _ = fs::create_dir_all(&dir);
+                    crate::panel::spawn_file_manager(&state.panel.default_file_manager, &state.socket_name, Some(&dir));
+                }
+            }
+            SettingsAction::SetCursorVariant(v) => {
+                if v == "custom" && state.settings.cursor_hsv.is_none() {
+                    state.settings.cursor_hsv = Some(rgb_to_hsv(state.panel.cursor_custom_rgb));
+                }
+                state.panel.cursor_variant = v.to_string();
+                crate::cursors::apply_prefs(&state.panel, false);
+                save_all_prefs(state);
+            }
+            SettingsAction::AdjustCursorHsv(idx, delta) => {
+                let mut hsv = cursor_hsv(state);
+                hsv[idx] = if idx == 0 { (hsv[0] + delta).rem_euclid(360.0) } else { (hsv[idx] + delta).clamp(0.0, 1.0) };
+                set_cursor_hsv(state, hsv, true);
+            }
+            SettingsAction::AdjustCursorSize(delta) => {
+                state.panel.cursor_size = (state.panel.cursor_size + delta).clamp(16, 64);
+                crate::cursors::apply_prefs(&state.panel, false);
+                save_all_prefs(state);
+            }
+            SettingsAction::RecordShortcut(slot) => {
+                state.settings.recording_shortcut =
+                    if state.settings.recording_shortcut == Some(slot) { None } else { Some(slot) };
+            }
+            SettingsAction::ResetShortcut(slot) => {
+                state.settings.recording_shortcut = None;
+                finish_shortcut_recording(state, slot, Some(slot.default_chord().to_string()));
+            }
+            SettingsAction::ToggleTopbarScreenshot => {
+                state.panel.topbar_screenshot_button = !state.panel.topbar_screenshot_button;
+                save_all_prefs(state);
+            }
+            SettingsAction::ToggleIconGlass => {
+                state.panel.desktop_icon_glass = !state.panel.desktop_icon_glass;
+                save_all_prefs(state);
             }
             SettingsAction::SelectTab(tab) => {
                 state.settings.active_tab = tab;
                 state.settings.wifi_password_prompt = None;
                 match tab {
+                    SettingsTab::Personalization => {
+                        state.settings.cursor_packs = crate::cursors::discover_packs();
+                    }
                     SettingsTab::Network => {
                         state.settings.refresh_wifi(false);
                     }
@@ -903,7 +1091,7 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
                 save_all_prefs(state);
             }
             SettingsAction::CycleDefaultTerminal => {
-                let terms = ["foot", "kitty", "alacritty", "wezterm", "konsole", "xterm"];
+                let terms = [crate::panel::OKAY_TERM, "foot", "kitty", "alacritty", "wezterm", "konsole", "xterm"];
                 let cur = terms
                     .iter()
                     .position(|x| *x == state.panel.default_terminal)
@@ -1001,9 +1189,11 @@ pub fn handle_settings_click(state: &mut OkayState, global_pos: Point<f64, Logic
             }
             SettingsAction::InstallUpdates => {
                 let cmd = crate::system_backends::install_system_updates_cmd();
-                let preferred = state.panel.default_terminal.clone();
+                let preferred = crate::panel::terminal_program(&state.panel.default_terminal);
+                let okay_term = crate::panel::terminal_program(crate::panel::OKAY_TERM);
                 let terms = [
                     preferred.as_str(),
+                    okay_term.as_str(),
                     "foot",
                     "kitty",
                     "alacritty",
@@ -1380,6 +1570,10 @@ pub fn render_settings_elements(
             let ptr = pointer_local(pointer_x, pointer_y, wx, wy);
             push_button(&mut canvas, &mut state.settings, (b1_x, cy, b1_w, 26), (wx, wy), ptr, "Reload Wallpaper", SettingsAction::ReloadWallpaper);
             push_button(&mut canvas, &mut state.settings, (b2_x, cy, b2_w, 26), (wx, wy), ptr, "Restore Defaults", SettingsAction::ResetPanelDefaults);
+        }
+
+        SettingsTab::Personalization => {
+            draw_personalization_tab(state, &mut canvas, content_x, cy - 4, (wx, wy), (pointer_x, pointer_y), accent);
         }
 
         SettingsTab::Displays => {
@@ -2361,7 +2555,10 @@ pub fn render_settings_elements(
                 canvas.draw_text_px(
                     content_x + 12,
                     cy + 13,
-                    "No blocked queries yet (local DNS proxy listening on 127.0.0.1:5353).",
+                    &format!(
+                        "No blocked queries yet (local DNS proxy listening on 127.0.0.1:{}).",
+                        crate::adshield::LOCAL_DNS_PORT
+                    ),
                     11.5,
                     [156, 164, 190, 230],
                 );
@@ -2660,6 +2857,225 @@ impl SettingsCanvas {
     fn draw_text_bold_raw(&mut self, x: i32, y: i32, text: &str, px_size: f32, color: [u8; 4]) {
         self.inner.draw_text_bold_px(x, y, text, px_size, color);
     }
+}
+
+/// Settings -> Personalization: cursor packs + recolor engine, screenshot shortcuts and the
+/// desktop icon glass.
+fn draw_personalization_tab(
+    state: &mut OkayState,
+    canvas: &mut SettingsCanvas,
+    content_x: i32,
+    mut cy: i32,
+    (wx, wy): (i32, i32),
+    (pointer_x, pointer_y): (i32, i32),
+    accent: [u8; 3],
+) {
+    let pal = canvas.pal;
+    let right = content_x + CARD_W - 12;
+    let ptr = pointer_local(pointer_x, pointer_y, wx, wy);
+    if state.settings.cursor_packs.is_empty() {
+        state.settings.cursor_packs = crate::cursors::discover_packs();
+    }
+    let recolorable = crate::cursors::active_pack_recolorable();
+    let custom = state.panel.cursor_variant == "custom" && recolorable;
+
+    // ---------------- Cursors ----------------
+    section_label(canvas, content_x, cy, "Cursors");
+    cy += 18;
+    let preview_h = 58;
+    let card_h = ROW_H + preview_h + ROW_H + 6 + if custom { ROW_H * 3 } else { 0 } + ROW_H;
+    card_bg(canvas, content_x, cy, CARD_W, card_h);
+
+    // Pack selector: [Open Folder]  [<] name [>]
+    row_label(canvas, content_x, cy, "Cursor Pack");
+    let next = (right - 26, cy + 6, 26, 22);
+    let name_w = 150;
+    let prev = (next.0 - name_w - 26, cy + 6, 26, 22);
+    push_button(canvas, &mut state.settings, prev, (wx, wy), ptr, "<", SettingsAction::CycleCursorPack(-1));
+    push_button(canvas, &mut state.settings, next, (wx, wy), ptr, ">", SettingsAction::CycleCursorPack(1));
+    let active_name = crate::cursors::active_pack_name().unwrap_or_else(|| state.panel.cursor_pack.clone());
+    let shown = canvas.inner.ellipsize_bold(&active_name, 12.5, name_w - 12);
+    let tw = canvas.inner.measure_text_bold_px(&shown, 12.5);
+    canvas.inner.draw_text_bold_px(prev.0 + 26 + (name_w - tw) / 2, cy + 10, &shown, 12.5, pal.fg_primary());
+    push_button(canvas, &mut state.settings, (prev.0 - 102, cy + 6, 94, 22), (wx, wy), ptr, "Open Folder", SettingsAction::OpenCursorPacksFolder);
+    card_separator(canvas, content_x, cy + ROW_H, CARD_W);
+    cy += ROW_H;
+
+    // Live preview strip (rendered by the cursor engine with the current colors).
+    const SHAPES: [&str; 9] = ["default", "pointer", "text", "wait", "grab", "crosshair", "nwse-resize", "move", "not-allowed"];
+    let cell = 44;
+    let px = 40u32;
+    let look_key = format!(
+        "{}|{}|{:?}|{}",
+        active_name, state.panel.cursor_variant, state.panel.cursor_custom_rgb, state.panel.cursor_size
+    );
+    if state.settings.cursor_previews_key != look_key {
+        state.settings.cursor_previews = SHAPES
+            .iter()
+            .filter_map(|s| crate::cursors::preview_rgba(s, px).map(|p| (s.to_string(), p)))
+            .collect();
+        state.settings.cursor_previews_key = look_key;
+    }
+    let n = SHAPES.len() as i32;
+    let strip_w = n * cell + (n - 1) * 6;
+    let mut tx = content_x + (CARD_W - strip_w) / 2;
+    let ty = cy + (preview_h - cell) / 2;
+    for shape in SHAPES {
+        let tile = if pal.light_mode { [0, 0, 0, 12] } else { [255, 255, 255, 12] };
+        canvas.inner.fill_rounded_rect_aa(tx, ty, cell, cell, 9, tile);
+        if let Some((_, rgba)) = state.settings.cursor_previews.iter().find(|(s, _)| s == shape) {
+            let o = (cell - px as i32) / 2;
+            blit_rounded_rgba(&mut canvas.inner, tx + o, ty + o, px as i32, px as i32, 0, rgba);
+        }
+        tx += cell + 6;
+    }
+    card_separator(canvas, content_x, cy + preview_h, CARD_W);
+    cy += preview_h;
+
+    // Color variants + custom picker swatch.
+    row_label(canvas, content_x, cy + 3, "Color");
+    let swatches: Vec<(&'static str, Option<[u8; 3]>)> = crate::cursors::VARIANTS
+        .iter()
+        .map(|(id, _, c)| (*id, Some(*c)))
+        .chain(std::iter::once(("custom", None)))
+        .collect();
+    let sn = swatches.len() as i32;
+    let row_h = ROW_H + 6;
+    for (i, (id, color)) in swatches.iter().enumerate() {
+        let dcx = (right - 10 - (sn - 1 - i as i32) * 30) as f32;
+        let dcy = (cy + row_h / 2) as f32;
+        let selected = state.panel.cursor_variant == *id;
+        let dim = if recolorable { 255 } else { 90 };
+        if selected && recolorable {
+            canvas.inner.fill_circle_aa(dcx, dcy, 12.0, [accent[0], accent[1], accent[2], 255]);
+            canvas.inner.fill_circle_aa(dcx, dcy, 10.2, if pal.light_mode { [255, 255, 255, 255] } else { [28, 30, 42, 255] });
+        }
+        match color {
+            Some(c) if *id == "default" => {
+                // macOS default: black fill with a white outline.
+                canvas.inner.fill_circle_aa(dcx, dcy, 8.0, [255, 255, 255, dim]);
+                canvas.inner.fill_circle_aa(dcx, dcy, 6.4, [c[0], c[1], c[2], dim]);
+            }
+            Some(c) => canvas.inner.fill_circle_aa(dcx, dcy, 8.0, [c[0], c[1], c[2], dim]),
+            None => {
+                // Hue wheel swatch, center shows the current custom color.
+                for k in 0..24 {
+                    let a = k as f32 / 24.0 * std::f32::consts::TAU;
+                    let c = hsv_to_rgb([k as f32 * 15.0, 0.85, 1.0]);
+                    canvas.inner.fill_circle_aa(dcx + 5.6 * a.cos(), dcy + 5.6 * a.sin(), 2.6, [c[0], c[1], c[2], dim]);
+                }
+                let c = state.panel.cursor_custom_rgb;
+                canvas.inner.fill_circle_aa(dcx, dcy, 3.6, [c[0], c[1], c[2], dim]);
+            }
+        }
+        if recolorable {
+            let hit = Rectangle::new((wx + dcx as i32 - 14, wy + cy).into(), (28, row_h).into());
+            state.settings.hit_regions.push((hit, SettingsAction::SetCursorVariant(id)));
+        }
+    }
+    if !recolorable {
+        canvas.inner.draw_text_px(content_x + 70, cy + 14, "(fixed colors)", 11.0, pal.fg_secondary());
+    }
+    card_separator(canvas, content_x, cy + row_h, CARD_W);
+    cy += row_h;
+
+    if custom {
+        let hsv = cursor_hsv(state);
+        let rgb = state.panel.cursor_custom_rgb;
+        let hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+        let rows: [(&str, String, f64, SliderKind, f32); 3] = [
+            ("Hue", hex, hsv[0] as f64 / 360.0, SliderKind::CursorHue, 10.0),
+            ("Saturation", format!("{:.0}%", hsv[1] * 100.0), hsv[1] as f64, SliderKind::CursorSat, 0.05),
+            ("Brightness", format!("{:.0}%", hsv[2] * 100.0), hsv[2] as f64, SliderKind::CursorBright, 0.05),
+        ];
+        for (i, (label, value, norm, kind, step)) in rows.into_iter().enumerate() {
+            slider_row(
+                canvas,
+                &mut state.settings,
+                (content_x, cy, wx, wy),
+                label,
+                &value,
+                norm,
+                rgb,
+                kind,
+                SettingsAction::AdjustCursorHsv(i, -step),
+                SettingsAction::AdjustCursorHsv(i, step),
+            );
+            card_separator(canvas, content_x, cy + ROW_H, CARD_W);
+            cy += ROW_H;
+        }
+    }
+
+    row_label(canvas, content_x, cy, "Size");
+    let lw = canvas.measure_text_px("Size", 13.0);
+    canvas.inner.draw_text_px(content_x + 14 + lw + 10, cy + (ROW_H - 12) / 2, &format!("{} px", state.panel.cursor_size), 11.5, pal.fg_secondary());
+    let (minus, plus) = stepper(canvas, right, cy);
+    state.settings.hit_regions.push((to_global(minus, wx, wy), SettingsAction::AdjustCursorSize(-4)));
+    state.settings.hit_regions.push((to_global(plus, wx, wy), SettingsAction::AdjustCursorSize(4)));
+    cy += ROW_H + 14;
+
+    // ---------------- Screenshots ----------------
+    section_label(canvas, content_x, cy, "Screenshots");
+    cy += 18;
+    card_bg(canvas, content_x, cy, CARD_W, ROW_H * 3);
+    for (slot, label, chord) in [
+        (ShortcutSlot::ScreenshotFull, "Capture Entire Screen", state.panel.screenshot_full_keys.clone()),
+        (ShortcutSlot::ScreenshotArea, "Capture Selected Region", state.panel.screenshot_area_keys.clone()),
+    ] {
+        row_label(canvas, content_x, cy, label);
+        let recording = state.settings.recording_shortcut == Some(slot);
+        let key_rect = (right - 26 - 6 - 170, cy + 5, 170, 24);
+        let hovered = local_contains(key_rect, ptr);
+        let (bg, fg) = if recording {
+            ([accent[0], accent[1], accent[2], 235], contrast_fg(accent))
+        } else if hovered {
+            (pal.pill_hover(), pal.fg_primary())
+        } else if pal.light_mode {
+            ([0, 0, 0, 14], pal.fg_primary())
+        } else {
+            ([255, 255, 255, 18], pal.fg_primary())
+        };
+        canvas.inner.fill_rounded_rect_aa(key_rect.0, key_rect.1, key_rect.2, key_rect.3, 7, bg);
+        let text = if recording {
+            "Press keys... (Esc cancels)".to_string()
+        } else {
+            crate::keychord::KeyChord::parse(&chord).map(|c| c.display()).unwrap_or(chord)
+        };
+        let text = canvas.inner.ellipsize(&text, 12.0, key_rect.2 - 14);
+        let tw = canvas.measure_text_px(&text, 12.0);
+        canvas.inner.draw_text_px(key_rect.0 + (key_rect.2 - tw) / 2, key_rect.1 + 5, &text, 12.0, fg);
+        state.settings.hit_regions.push((to_global(key_rect, wx, wy), SettingsAction::RecordShortcut(slot)));
+        // Reset to default (circular arrow).
+        let reset = (right - 26, cy + 5, 26, 24);
+        if local_contains(reset, ptr) {
+            canvas.inner.fill_rounded_rect_aa(reset.0, reset.1, reset.2, reset.3, 7, pal.pill_hover());
+        }
+        let (rcx, rcy) = ((reset.0 + 13) as f32, (reset.1 + 12) as f32);
+        let fgc = pal.fg_secondary();
+        for k in 0..14 {
+            let a0 = (40.0 + k as f32 * 20.0).to_radians();
+            let a1 = (40.0 + (k + 1) as f32 * 20.0).to_radians();
+            crate::icons::draw_thick_line(&mut canvas.inner, rcx + 5.0 * a0.cos(), rcy + 5.0 * a0.sin(), rcx + 5.0 * a1.cos(), rcy + 5.0 * a1.sin(), 0.65, fgc);
+        }
+        let (hx, hy) = (rcx + 5.0 * 40f32.to_radians().cos(), rcy + 5.0 * 40f32.to_radians().sin());
+        crate::icons::draw_thick_line(&mut canvas.inner, hx, hy, hx + 2.8, hy - 0.6, 0.65, fgc);
+        crate::icons::draw_thick_line(&mut canvas.inner, hx, hy, hx + 0.4, hy - 2.9, 0.65, fgc);
+        state.settings.hit_regions.push((to_global(reset, wx, wy), SettingsAction::ResetShortcut(slot)));
+        card_separator(canvas, content_x, cy + ROW_H, CARD_W);
+        cy += ROW_H;
+    }
+    row_label(canvas, content_x, cy, "Show Screenshot Button in Menu Bar");
+    toggle_right(canvas, "Topbar Screenshot", right, cy, state.panel.topbar_screenshot_button, accent);
+    state.settings.hit_regions.push((to_global((content_x, cy, CARD_W, ROW_H), wx, wy), SettingsAction::ToggleTopbarScreenshot));
+    cy += ROW_H + 14;
+
+    // ---------------- Desktop ----------------
+    section_label(canvas, content_x, cy, "Desktop");
+    cy += 18;
+    card_bg(canvas, content_x, cy, CARD_W, ROW_H);
+    row_label(canvas, content_x, cy, "Frosted Glass Behind Desktop Icons");
+    toggle_right(canvas, "Desktop Icon Glass", right, cy, state.panel.desktop_icon_glass, accent);
+    state.settings.hit_regions.push((to_global((content_x, cy, CARD_W, ROW_H), wx, wy), SettingsAction::ToggleIconGlass));
 }
 
 /// Converts a window-local rect tuple `(x, y, w, h)` to a global logical rectangle.

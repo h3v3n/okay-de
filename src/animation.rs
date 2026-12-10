@@ -132,6 +132,10 @@ pub struct AnimationManager {
     pub tray_open_anim: f32,
     /// Active dock icon bounce timestamps (`key -> started_at`).
     pub dock_bounces: HashMap<String, Instant>,
+    /// Open progress of additional menu bar popovers (`key -> 0.0 ..= 1.0`), see [`Self::step_popover`].
+    pub popover_anims: HashMap<&'static str, f32>,
+    /// Speed-scaled delta time of the current frame (seconds).
+    pub frame_dt: f32,
 }
 
 impl Default for AnimationManager {
@@ -153,6 +157,8 @@ impl Default for AnimationManager {
             top_menu_open_anim: 0.0,
             tray_open_anim: 0.0,
             dock_bounces: HashMap::new(),
+            popover_anims: HashMap::new(),
+            frame_dt: 0.016,
         }
     }
 }
@@ -305,6 +311,7 @@ impl AnimationManager {
         self.last_tick = now;
 
         if !self.enabled {
+            self.frame_dt = raw_dt;
             self.workspace_slide_x = 0.0;
             self.launcher_open_anim = if launcher_open { 1.0 } else { 0.0 };
             self.calendar_open_anim = if calendar_open { 1.0 } else { 0.0 };
@@ -325,6 +332,7 @@ impl AnimationManager {
             .retain(|_, started| started.elapsed().as_secs_f32() < 0.85);
 
         let dt = raw_dt * self.speed.clamp(0.35, 3.0);
+        self.frame_dt = dt;
 
         // Exponential spring decay for workspace slide
         let decay = (-14.0 * dt as f64).exp();
@@ -335,12 +343,12 @@ impl AnimationManager {
 
         // Material 3 Emphasized Decelerate popup animations (~190-210 ms)
         step_towards(&mut self.launcher_open_anim, if launcher_open { 1.0 } else { 0.0 }, dt * 5.2);
-        step_towards(&mut self.calendar_open_anim, if calendar_open { 1.0 } else { 0.0 }, dt * 5.2);
-        step_towards(&mut self.notif_open_anim, if notif_open { 1.0 } else { 0.0 }, dt * 5.2);
+        step_towards(&mut self.calendar_open_anim, if calendar_open { 1.0 } else { 0.0 }, dt * POPOVER_RATE);
+        step_towards(&mut self.notif_open_anim, if notif_open { 1.0 } else { 0.0 }, dt * POPOVER_RATE);
         step_towards(&mut self.clipboard_open_anim, if clipboard_open { 1.0 } else { 0.0 }, dt * 5.2);
-        step_towards(&mut self.control_center_open_anim, if control_center_open { 1.0 } else { 0.0 }, dt * 5.2);
-        step_towards(&mut self.top_menu_open_anim, if top_menu_open { 1.0 } else { 0.0 }, dt * 5.5);
-        step_towards(&mut self.tray_open_anim, if tray_open { 1.0 } else { 0.0 }, dt * 5.2);
+        step_towards(&mut self.control_center_open_anim, if control_center_open { 1.0 } else { 0.0 }, dt * POPOVER_RATE);
+        step_towards(&mut self.top_menu_open_anim, if top_menu_open { 1.0 } else { 0.0 }, dt * POPOVER_RATE);
+        step_towards(&mut self.tray_open_anim, if tray_open { 1.0 } else { 0.0 }, dt * POPOVER_RATE);
 
         for anim in self.windows.values_mut() {
             if anim.open_progress < 1.0 {
@@ -372,6 +380,20 @@ impl AnimationManager {
                 anim.minimize_progress = (anim.minimize_progress - dt * min_rate).max(0.0);
             }
         }
+    }
+
+    /// Advances (once per frame, primary output only) and returns the open progress of the menu bar
+    /// popover `key`. Used by popovers that have no dedicated field (widget menus, Activity popup).
+    pub fn step_popover(&mut self, key: &'static str, open: bool) -> f32 {
+        let enabled = self.enabled;
+        let dt = self.frame_dt;
+        let v = self.popover_anims.entry(key).or_insert(0.0);
+        if !enabled {
+            *v = if open { 1.0 } else { 0.0 };
+        } else {
+            step_towards(v, if open { 1.0 } else { 0.0 }, dt * POPOVER_RATE);
+        }
+        *v
     }
 
     /// Returns `true` if `id` is currently playing a Magic Lamp / ScaleGlide minimize or restore animation.
@@ -704,6 +726,9 @@ void main() {
     }
 }
 
+/// Linear progress per second of menu bar popover Magic Lamp transitions (~260 ms).
+const POPOVER_RATE: f32 = 3.9;
+
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -727,121 +752,6 @@ fn step_towards(val: &mut f32, target: f32, max_delta: f32) {
     } else {
         *val -= max_delta;
     }
-}
-
-/// Renders a Top Bar menu/popover (`Calendar`, `Notification Center`, `Quick Settings`, `Top Bar Dropdown`)
-/// with a smooth Magic Lamp / Genie unfold animation from its exact Top Bar anchor button.
-pub fn render_topbar_genie_canvas(
-    pixels: &[u8],
-    w: i32,
-    h: i32,
-    local_pos: Point<i32, Logical>,
-    anchor_local_x: i32,
-    progress: f32,
-    renderer: &mut GlesRenderer,
-    scale: Scale<f64>,
-) -> Option<OkayRenderElements> {
-    if w <= 0 || h <= 0 || progress <= 0.01 {
-        return None;
-    }
-    let tex = renderer
-        .import_memory(
-            pixels,
-            Fourcc::Abgr8888,
-            Size::<i32, BufferCoords>::from((w, h)),
-            false,
-        )
-        .ok()?;
-
-    const GENIE_POPOVER_FRAG: &str = r#"
-//_DEFINES
-precision mediump float;
-varying vec2 v_coords;
-uniform float alpha;
-uniform vec2 u_size;
-uniform float u_anchor_x;
-uniform float u_t;
-#ifdef EXTERNAL
-uniform samplerExternalOES tex;
-#else
-uniform sampler2D tex;
-#endif
-
-// Material 3 Emphasized Decelerate approximation: fast initial burst, gentle settle
-float m3EmphasizedDecel(float t) {
-    float x = clamp(t, 0.0, 1.0);
-    float inv = 1.0 - x;
-    return 1.0 - inv * inv * inv * inv;
-}
-
-void main() {
-    vec2 px = v_coords * u_size;
-    float ease = m3EmphasizedDecel(u_t);
-    float s = mix(0.95, 1.00, ease);
-
-    // Uniform scale anchored cleanly at the Top Bar button (u_anchor_x, 0.0) without mesh bending
-    vec2 pivot = vec2(clamp(u_anchor_x, 16.0, max(u_size.x - 16.0, 16.0)), 0.0);
-    vec2 src_px = pivot + (px - pivot) / s;
-    vec2 uv = src_px / u_size;
-
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        gl_FragColor = vec4(0.0);
-        return;
-    }
-
-    vec4 col = texture2D(tex, uv);
-    #ifdef NO_ALPHA
-    col.a = 1.0;
-    #endif
-    gl_FragColor = col * (alpha * ease);
-}
-"#;
-
-    thread_local! {
-        static GENIE_POPOVER_SHADER: RefCell<Option<GlesTexProgram>> = const { RefCell::new(None) };
-    }
-
-    let prog = GENIE_POPOVER_SHADER.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        if borrow.is_none() {
-            if let Ok(p) = renderer.compile_custom_texture_shader(
-                GENIE_POPOVER_FRAG,
-                &[
-                    UniformName::new("u_size", UniformType::_2f),
-                    UniformName::new("u_anchor_x", UniformType::_1f),
-                    UniformName::new("u_t", UniformType::_1f),
-                ],
-            ) {
-                *borrow = Some(p);
-            }
-        }
-        borrow.clone()
-    })?;
-
-    let phys_loc: Point<i32, Physical> = local_pos.to_physical_precise_round(scale);
-    let tex_elem = TextureRenderElement::from_texture_with_damage(
-        Id::new(),
-        renderer.context_id(),
-        phys_loc.to_f64(),
-        tex,
-        1,
-        Transform::Normal,
-        Some(1.0),
-        Some(Rectangle::from_size(Size::from((w as f64, h as f64)))),
-        Some(Size::from((w, h))),
-        None,
-        DamageSnapshot::empty(),
-        Kind::Unspecified,
-    );
-    Some(OkayRenderElements::TexShader(TextureShaderElement::new(
-        tex_elem,
-        prog,
-        vec![
-            Uniform::new("u_size", [w as f32, h as f32]),
-            Uniform::new("u_anchor_x", anchor_local_x as f32),
-            Uniform::new("u_t", progress.clamp(0.0, 1.0)),
-        ],
-    )))
 }
 
 /// Renders the App Launcher / Launchpad with a smooth Magic Lamp / Genie upward bloom from the Dock.

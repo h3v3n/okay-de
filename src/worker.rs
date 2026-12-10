@@ -252,7 +252,9 @@ pub fn handle_response(state: &mut OkayState, resp: WorkerResponse) {
             );
         }
         WorkerResponse::ScreenshotDone { path, ok, via_grim } => {
-            if ok {
+            if crate::screenshot::mark_saved(state, &path, ok) {
+                // The floating thumbnail is the confirmation.
+            } else if ok {
                 let method = if via_grim { "grim" } else { "compositor" };
                 state.overlays.push_notification(
                     "Screenshot Saved",

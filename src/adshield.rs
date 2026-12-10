@@ -1,9 +1,10 @@
 use std::{
     collections::{HashSet, VecDeque},
     fs,
+    io::Write,
     net::UdpSocket,
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -71,7 +72,9 @@ const STARTER_BLOCKLIST: &[&str] = &[
 ];
 
 const UPSTREAM_DNS: &str = "1.1.1.1:53";
-const LOCAL_DNS_BIND: &str = "127.0.0.1:5353";
+/// Local DNS proxy port. 5353 is reserved for mDNS (systemd-resolved / Avahi), so AdShield uses 5354.
+pub const LOCAL_DNS_PORT: u16 = 5354;
+const LOCAL_DNS_BIND: &str = "127.0.0.1:5354";
 const BLOCKLIST_URL: &str = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts";
 
 #[derive(Debug, Clone)]
@@ -145,11 +148,11 @@ impl AdShieldManager {
             blacklist,
             updating: false,
             status_msg: if enabled {
-                "Active (DNS :5353 + Hosts)".to_string()
+                format!("Active (DNS :{LOCAL_DNS_PORT} + Hosts)")
             } else {
                 "Disabled".to_string()
             },
-            dns_port: 5353,
+            dns_port: LOCAL_DNS_PORT,
             cmd_tx: Some(cmd_tx),
             evt_rx: Some(evt_rx),
         }
@@ -524,66 +527,117 @@ fn download_and_save_blocklist() -> Result<HashSet<String>, String> {
     Ok(set)
 }
 
-/// Updates `/etc/hosts` section `# BEGIN OKAY-ADSHIELD` .. `# END OKAY-ADSHIELD` via `pkexec` on Fedora.
+/// Root-side script that rewrites the `# BEGIN OKAY-ADSHIELD` .. `# END OKAY-ADSHIELD` section of
+/// `/etc/hosts`. The new section is read from stdin, so no user-writable file is ever handed to root.
+/// The staging file is created with `mktemp` next to `/etc/hosts` (root-only directory, same filesystem)
+/// and atomically renamed over it. The script is a constant - nothing is interpolated into it.
+const HOSTS_UPDATE_SCRIPT: &str = r#"set -eu
+umask 022
+tmp="$(mktemp /etc/.hosts.okay-adshield.XXXXXX)"
+trap 'rm -f "$tmp"' EXIT
+sed '/^# BEGIN OKAY-ADSHIELD$/,/^# END OKAY-ADSHIELD$/d' /etc/hosts > "$tmp"
+cat >> "$tmp"
+chmod 0644 "$tmp"
+mv -f "$tmp" /etc/hosts
+trap - EXIT
+if command -v restorecon >/dev/null 2>&1; then restorecon /etc/hosts || true; fi
+"#;
+
+/// Only plain hostnames are written to `/etc/hosts` (letters, digits, `-`, `_`, `.`).
+fn is_hosts_safe_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 253
+        && !domain.starts_with(['-', '.'])
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Builds the AdShield section for `/etc/hosts` (empty when disabled). Sorted for a stable file.
+fn build_hosts_section(
+    enabled: bool,
+    blocklist: &HashSet<String>,
+    whitelist: &HashSet<String>,
+    blacklist: &HashSet<String>,
+) -> String {
+    if !enabled {
+        return String::new();
+    }
+    let mut domains: Vec<&str> = blocklist
+        .iter()
+        .chain(blacklist.iter())
+        .filter(|d| !whitelist.contains(*d) && is_hosts_safe_domain(d))
+        .map(String::as_str)
+        .collect();
+    domains.sort_unstable();
+    domains.dedup();
+    let mut out = String::from("# BEGIN OKAY-ADSHIELD\n");
+    for dom in domains {
+        out.push_str("0.0.0.0 ");
+        out.push_str(dom);
+        out.push('\n');
+    }
+    out.push_str("# END OKAY-ADSHIELD\n");
+    out
+}
+
+/// Updates the AdShield section of `/etc/hosts` via `pkexec` (the new section is piped on stdin).
 fn apply_fedora_system_hosts(
     enabled: bool,
     blocklist: &HashSet<String>,
     whitelist: &HashSet<String>,
     blacklist: &HashSet<String>,
 ) -> String {
-    let tmp_hosts = std::env::temp_dir().join("okay-adshield-hosts.txt");
-    if enabled {
-        let mut lines = Vec::new();
-        lines.push("# BEGIN OKAY-ADSHIELD".to_string());
-        for dom in blocklist.iter().chain(blacklist.iter()) {
-            if !whitelist.contains(dom) {
-                lines.push(format!("0.0.0.0 {}", dom));
-            }
-        }
-        lines.push("# END OKAY-ADSHIELD".to_string());
-        if let Err(e) = fs::write(&tmp_hosts, lines.join("\n")) {
-            tracing::warn!("AdShield temp hosts write failed: {}", e);
-            return "Active (DNS :5353)".to_string();
-        }
+    let section = build_hosts_section(enabled, blocklist, whitelist, blacklist);
+    let dns_only = if enabled {
+        format!("Active (DNS :{LOCAL_DNS_PORT})")
     } else {
-        let _ = fs::write(&tmp_hosts, "");
-    }
-
-    let tmp_path_str = tmp_hosts.to_string_lossy().to_string();
-    let script = if enabled {
-        format!(
-            "sed -i '/^# BEGIN OKAY-ADSHIELD$/,/^# END OKAY-ADSHIELD$/d' /etc/hosts && cat '{}' >> /etc/hosts",
-            tmp_path_str.replace('\'', "")
-        )
-    } else {
-        "sed -i '/^# BEGIN OKAY-ADSHIELD$/,/^# END OKAY-ADSHIELD$/d' /etc/hosts".to_string()
+        "Disabled".to_string()
     };
 
-    match Command::new("pkexec").args(["sh", "-c", &script]).output() {
+    let mut child = match Command::new("pkexec")
+        .args(["sh", "-c", HOSTS_UPDATE_SCRIPT])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            tracing::warn!("AdShield pkexec unavailable: {}", e);
+            return dns_only;
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(section.as_bytes()) {
+            tracing::warn!("AdShield: failed to pass hosts section to pkexec: {}", e);
+        }
+        // stdin is dropped here, closing the pipe so `cat` in the script finishes.
+    }
+
+    match child.wait_with_output() {
         Ok(out) if out.status.success() => {
-            let _ = fs::remove_file(&tmp_hosts);
             if enabled {
-                "Active (System /etc/hosts + DNS :5353)".to_string()
+                format!("Active (System /etc/hosts + DNS :{LOCAL_DNS_PORT})")
             } else {
                 "Disabled".to_string()
             }
         }
-        Ok(_) => {
-            let _ = fs::remove_file(&tmp_hosts);
+        Ok(out) => {
+            tracing::warn!(
+                "AdShield /etc/hosts update failed ({:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
             if enabled {
-                "Active (DNS :5353; /etc/hosts auth skipped)".to_string()
+                format!("Active (DNS :{LOCAL_DNS_PORT}; /etc/hosts auth skipped)")
             } else {
-                "Disabled (DNS :5353; /etc/hosts unchanged)".to_string()
+                format!("Disabled (DNS :{LOCAL_DNS_PORT}; /etc/hosts unchanged)")
             }
         }
         Err(e) => {
-            let _ = fs::remove_file(&tmp_hosts);
-            tracing::warn!("AdShield pkexec unavailable: {}", e);
-            if enabled {
-                "Active (DNS :5353)".to_string()
-            } else {
-                "Disabled".to_string()
-            }
+            tracing::warn!("AdShield pkexec wait failed: {}", e);
+            dns_only
         }
     }
 }

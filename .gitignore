@@ -1,6 +1,5 @@
 # Rust / Cargo build artifacts
 /target/
-Cargo.lock
 
 # Editor & IDE files
 .vscode/

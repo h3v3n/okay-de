@@ -8,6 +8,11 @@ mod app;
 mod canvas;
 mod fsops;
 mod icons;
+// Shared with the compositor's desktop menus; okay-files draws generic app glyphs, so the
+// icon name is unused here.
+#[allow(dead_code)]
+#[path = "../../mimeapps.rs"]
+mod mimeapps;
 mod thumbs;
 mod watch;
 

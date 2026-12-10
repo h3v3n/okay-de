@@ -1,0 +1,25 @@
+[package]
+name = "okay-term"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "GPU-accelerated terminal emulator for OKay DE (winit + wgpu + glyphon + alacritty_terminal)"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "okay-term"
+path = "src/main.rs"
+
+[dependencies]
+alacritty_terminal = "0.26"
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+glyphon = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+pollster = "0.4"
+portable-pty = "0.9"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+wgpu = "30"
+# Server-side decorations come from the compositor; no client-side adwaita frame.
+winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-dlopen", "x11", "rwh_06"] }

@@ -102,7 +102,7 @@ pub fn collect_output_elements(
     }
 
     // 0. Pointer cursor (topmost element on whichever output contains the pointer)
-    if output_geo.to_f64().contains(state.pointer_location) {
+    if output_geo.to_f64().contains(state.pointer_location) && !state.capturing_screenshot {
         let local_cursor = state.pointer_location - output_geo.loc.to_f64();
         let elapsed_ms = state.start_time.elapsed().as_millis() as u64;
         elements.extend(collect_cursor_elements(
@@ -112,6 +112,13 @@ pub fn collect_output_elements(
             renderer,
             scale,
         ));
+    }
+
+    // 0'. Floating screenshot flash / thumbnail (above everything but the pointer)
+    if !state.ext_locked {
+        elements.extend(crate::screenshot::preview_elements(state, renderer, output, scale));
+        // 0''. Context menus (desktop, icons, titlebars, menu bar widgets)
+        elements.extend(crate::context_menu::render_elements(state, renderer, output, scale));
     }
 
     // 0a. ext_session_lock_v1: when locked, render ONLY the lock surface(s) + cursor (hide desktop & windows)
@@ -136,6 +143,40 @@ pub fn collect_output_elements(
     // so Dual-Kawase blur can capture them when dirty without re-running on idle frames.
     let mut bg_elements: Vec<OkayRenderElements> = Vec::new();
     let layer_map = layer_map_for_output(output);
+
+    // 2a. Blurred desktop backdrop (wallpaper + background layers only) for the icon glass tiles
+    //     and for okay-term windows that ask for blur-behind.
+    //     Cached: re-blurred only when the wallpaper revision, the background layer set or the
+    //     output size changes (animated background layers refresh at 2 Hz).
+    let term_blur = crate::blur::okay_term_wants_blur()
+        && state.space.elements().any(|w| {
+            state.workspaces.is_visible(w) && crate::panel::window_app_id(w) == "okay-term"
+        });
+    if term_blur || (state.overlays.show_desktop_icons && state.panel.desktop_icon_glass) {
+        let mut backdrop: Vec<OkayRenderElements> = Vec::new();
+        let mut key: u64 = state.desktop.revision.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut live = false;
+        for layer in layer_map.layers_on(Layer::Background).rev() {
+            if let Some(geo) = layer_map.layer_geometry(layer) {
+                live = true;
+                key = key.rotate_left(7) ^ (geo.size.w as u64) << 20 ^ geo.size.h as u64;
+                let loc = geo.loc.to_physical_precise_round(scale);
+                backdrop.extend(render_elements_from_surface_tree::<_, OkayRenderElements>(
+                    renderer,
+                    layer.wl_surface(),
+                    loc,
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                ));
+            }
+        }
+        if let Some(bg) = state.desktop.background_element(renderer, output, scale) {
+            backdrop.push(bg);
+        }
+        let clear_color = Color32F::from(state.theme.background_color);
+        crate::blur::update_desktop_backdrop(renderer, output, scale, &backdrop, key, live, clear_color);
+    }
 
     // 2b. Active Magic Lamp (Genie) minimize / restore animations
     for window in state.space.elements().rev() {
@@ -284,32 +325,37 @@ pub fn collect_output_elements(
             });
 
             if let Some(rounded_elem) = rendered_offscreen {
+                // Every layer of the open transition (veil, window, shadow) shares the exact same
+                // animated rect. Drawing the shadow at the final size while the window is still
+                // scaled down left a detached dark frame around the opening window.
+                let base_loc = local_loc + win_geo.loc - Point::from((0, tb_h));
+                let (anim_rect, anim_r) = open_anim_rect(base_loc, full_w, full_h, open_ease, corner_radius);
                 if open_blur_alpha > 0.005 {
-                    let start_dim = (full_w.min(full_h) as f32 * 0.18).max(40.0);
-                    let sw = (start_dim + (full_w as f32 - start_dim) * open_ease).round() as i32;
-                    let sh = (start_dim + (full_h as f32 - start_dim) * open_ease).round() as i32;
-                    let sx = local_loc.x + win_geo.loc.x + (full_w - sw) / 2;
-                    let sy = local_loc.y + win_geo.loc.y - tb_h + (full_h - sh) / 2;
-                    let anim_r = (sw.min(sh) as f32 * 0.5) * (1.0 - open_ease) + corner_radius * open_ease;
-                    let blur_area = Rectangle::new((sx, sy).into(), (sw, sh).into());
-                    if let Some(blur_elem) = open_blur_veil_element(renderer, blur_area, anim_r, open_blur_alpha) {
+                    if let Some(blur_elem) = open_blur_veil_element(renderer, anim_rect, anim_r, open_blur_alpha) {
                         bg_elements.push(blur_elem);
                     }
                 }
                 bg_elements.push(rounded_elem);
-                // Soft layered drop shadow beneath the window (skipped for edge-to-edge maximized windows)
-                if !is_maximized && open_ease > 0.6 {
-                    let shadow_rect = Rectangle::new(
-                        local_loc + win_geo.loc - Point::from((0, tb_h)),
-                        (full_w, full_h).into(),
-                    );
+                // Frosted wallpaper behind translucent okay-term windows (drawn under the window).
+                if term_blur && crate::panel::window_app_id(window) == "okay-term" {
+                    if let Some(frost) =
+                        crate::blur::window_backdrop_element(renderer, output, scale, anim_rect, anim_r, alpha * open_ease)
+                    {
+                        bg_elements.push(frost);
+                    }
+                }
+                // Soft layered drop shadow beneath the window (skipped for edge-to-edge maximized
+                // windows). It grows with the window and fades in quadratically so the dark
+                // penumbra never outweighs the still-translucent window during the transition.
+                if !is_maximized {
                     let strength = if is_focused { 1.0 } else { 0.6 };
+                    let shadow_alpha = alpha * open_ease * open_ease;
                     if let Some(sh) = window_shadow_element(
                         renderer,
-                        shadow_rect,
-                        corner_radius.max(4.0),
+                        anim_rect,
+                        anim_r.max(4.0),
                         strength,
-                        alpha,
+                        shadow_alpha,
                     ) {
                         bg_elements.push(sh);
                     }
@@ -443,155 +489,7 @@ pub fn collect_output_elements(
     elements
 }
 
-struct LoadedXcursorFrame {
-    buffer: MemoryRenderBuffer,
-    logical_size: Size<i32, Logical>,
-    xhot: i32,
-    yhot: i32,
-    delay_ms: u64,
-}
-
-fn load_xcursor_frames(cursor_name: &str, target_size: u32) -> Option<Vec<LoadedXcursorFrame>> {
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let h = std::path::PathBuf::from(home);
-        dirs.push(h.join(".local/share/icons/okay-cursors/cursors"));
-        dirs.push(h.join(".icons/okay-cursors/cursors"));
-    }
-    dirs.push(std::path::PathBuf::from("cursors/okay-cursors/cursors"));
-    dirs.push(std::path::PathBuf::from("/usr/share/icons/okay-cursors/cursors"));
-
-    let path = dirs
-        .into_iter()
-        .map(|d| d.join(cursor_name))
-        .find(|p| p.exists())?;
-    let data = std::fs::read(path).ok()?;
-    if data.len() < 16 || &data[0..4] != b"Xcur" {
-        return None;
-    }
-
-    let read_u32 = |off: usize| -> Option<u32> {
-        let slice = data.get(off..off + 4)?;
-        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-    };
-
-    let header_size = read_u32(4)? as usize;
-    let ntoc = read_u32(12)? as usize;
-    if header_size < 16 || ntoc == 0 {
-        return None;
-    }
-
-    const XCURSOR_IMAGE_TYPE: u32 = 0xfffd_0002;
-    let mut best_nominal: Option<u32> = None;
-    let mut best_diff: u32 = u32::MAX;
-    let mut positions: Vec<(u32, usize)> = Vec::new();
-
-    for i in 0..ntoc {
-        let entry_off = header_size + i * 12;
-        let Some(chunk_type) = read_u32(entry_off) else {
-            break;
-        };
-        if chunk_type != XCURSOR_IMAGE_TYPE {
-            continue;
-        }
-        let nominal = read_u32(entry_off + 4)?;
-        let pos = read_u32(entry_off + 8)? as usize;
-        let diff = nominal.abs_diff(target_size);
-        if diff < best_diff {
-            best_diff = diff;
-            best_nominal = Some(nominal);
-        }
-        positions.push((nominal, pos));
-    }
-
-    let chosen_nominal = best_nominal?;
-    let mut frames = Vec::new();
-    for (nominal, pos) in positions {
-        if nominal != chosen_nominal {
-            continue;
-        }
-        let w = read_u32(pos + 16)? as i32;
-        let h = read_u32(pos + 20)? as i32;
-        let xhot = read_u32(pos + 24)? as i32;
-        let yhot = read_u32(pos + 28)? as i32;
-        let delay_ms = read_u32(pos + 32)? as u64;
-        if w <= 0 || h <= 0 || w > 256 || h > 256 {
-            continue;
-        }
-        let px_off = pos + 36;
-        let byte_len = (w as usize) * (h as usize) * 4;
-        let raw_px = data.get(px_off..px_off + byte_len)?;
-        let mut rgba = Vec::with_capacity(byte_len);
-        for chunk in raw_px.chunks_exact(4) {
-            // Xcursor little-endian ARGB -> [B, G, R, A] => RGBA for Fourcc::Abgr8888
-            rgba.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
-        }
-        let buffer = MemoryRenderBuffer::from_slice(
-            &rgba,
-            Fourcc::Abgr8888,
-            (w, h),
-            1,
-            Transform::Normal,
-            None,
-        );
-        frames.push(LoadedXcursorFrame {
-            buffer,
-            logical_size: Size::from((24, 24)),
-            xhot: (xhot * 24 + w / 2) / w,
-            yhot: (yhot * 24 + h / 2) / h,
-            delay_ms: delay_ms.max(16),
-        });
-    }
-
-    if frames.is_empty() {
-        None
-    } else {
-        Some(frames)
-    }
-}
-
-fn themed_cursor_frame(name: &str, elapsed_ms: u64) -> Option<(MemoryRenderBuffer, Size<i32, Logical>, Point<f64, Logical>)> {
-    thread_local! {
-        static XCURSOR_CACHE: RefCell<HashMap<String, Option<Vec<LoadedXcursorFrame>>>> =
-            RefCell::new(HashMap::new());
-    }
-
-    XCURSOR_CACHE.with(|cache| {
-        let mut map = cache.borrow_mut();
-        let entry = map.entry(name.to_string()).or_insert_with(|| {
-            load_xcursor_frames(name, 24).or_else(|| {
-                if name != "default" {
-                    load_xcursor_frames("default", 24)
-                } else {
-                    None
-                }
-            })
-        });
-        let frames = entry.as_ref()?;
-        let frame = if frames.len() == 1 {
-            &frames[0]
-        } else {
-            let total_ms: u64 = frames.iter().map(|f| f.delay_ms).sum();
-            let mut rem = if total_ms > 0 { elapsed_ms % total_ms } else { 0 };
-            let mut picked = &frames[0];
-            for f in frames {
-                if rem < f.delay_ms {
-                    picked = f;
-                    break;
-                }
-                rem -= f.delay_ms;
-            }
-            picked
-        };
-        Some((
-            frame.buffer.clone(),
-            frame.logical_size,
-            Point::from((frame.xhot as f64, frame.yhot as f64)),
-        ))
-    })
-}
-
-/// Renders either the client-provided cursor surface or a crisp `okay-cursors` pointer.
+/// Renders either the client-provided cursor surface or the active cursor pack (HiDPI, see `cursors.rs`).
 fn collect_cursor_elements(
     cursor_status: &CursorImageStatus,
     local_cursor: Point<f64, Logical>,
@@ -600,7 +498,7 @@ fn collect_cursor_elements(
     scale: Scale<f64>,
 ) -> Vec<OkayRenderElements> {
     let render_named = |name: &str, renderer: &mut GlesRenderer| -> Vec<OkayRenderElements> {
-        if let Some((buf, logical_size, hotspot)) = themed_cursor_frame(name, elapsed_ms) {
+        if let Some((buf, logical_size, hotspot)) = crate::cursors::cursor_frame(name, elapsed_ms, scale.x) {
             let phys_loc: Point<f64, Physical> = (local_cursor - hotspot)
                 .to_physical_precise_round::<f64, i32>(scale)
                 .to_f64();
@@ -752,6 +650,28 @@ pub fn evict_window_cache(id: &ObjectId) {
     });
 }
 
+/// Animated on-screen rect + corner radius of a window (titlebar included) during its open
+/// transition: it grows from a small rounded card centered on the final rect to the full size.
+/// `open_ease >= 0.999` returns the final rect and radius exactly.
+fn open_anim_rect(
+    base_loc: Point<i32, Logical>,
+    full_w: i32,
+    full_h: i32,
+    open_ease: f32,
+    corner_radius: f32,
+) -> (Rectangle<i32, Logical>, f32) {
+    if open_ease >= 0.999 {
+        return (Rectangle::new(base_loc, (full_w, full_h).into()), corner_radius);
+    }
+    let e = open_ease.clamp(0.0, 1.0);
+    let start_dim = (full_w.min(full_h) as f32 * 0.18).max(40.0);
+    let sw = (start_dim + (full_w as f32 - start_dim) * e).round().max(1.0) as i32;
+    let sh = (start_dim + (full_h as f32 - start_dim) * e).round().max(1.0) as i32;
+    let loc = Point::from((base_loc.x + (full_w - sw) / 2, base_loc.y + (full_h - sh) / 2));
+    let r = (sw.min(sh) as f32 * 0.5) * (1.0 - e) + corner_radius * e;
+    (Rectangle::new(loc, (sw, sh).into()), r)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_rounded_window_offscreen(
     renderer: &mut GlesRenderer,
@@ -880,10 +800,12 @@ void main() {
     // Continuous 1px inner hairline border around the entire rounded perimeter
     float border = (1.0 - smoothstep(0.0, 1.05, abs(d + 0.5))) * u_border_alpha;
 
+    // Everything here is premultiplied: the clipped window texel, then the white hairline
+    // composited *over* it with the standard premultiplied `src + dst * (1 - src.a)` operator.
     vec4 clipped = texel * mask;
-    vec3 out_rgb = clipped.rgb * (1.0 - border) + vec3(border) * mask;
-    float out_a = clamp(clipped.a + border * mask * (1.0 - clipped.a), 0.0, 1.0);
-    gl_FragColor = vec4(out_rgb * alpha, out_a * alpha);
+    float b = clamp(border * mask, 0.0, 1.0);
+    vec4 out_col = vec4(vec3(b), b) + clipped * (1.0 - b);
+    gl_FragColor = out_col * alpha;
 }
 "#;
 
@@ -909,31 +831,12 @@ void main() {
         borrow.clone()
     })?;
 
-    let (draw_logical_loc, draw_loc, draw_size, draw_radius): (
-        Point<i32, Logical>,
-        Point<i32, Physical>,
-        Size<i32, Logical>,
-        f32,
-    ) = if open_ease < 0.999 {
-        let start_dim = (full_w.min(full_h) as f32 * 0.18).max(40.0);
-        let sw = (start_dim + (full_w as f32 - start_dim) * open_ease).round().max(1.0) as i32;
-        let sh = (start_dim + (full_h as f32 - start_dim) * open_ease).round().max(1.0) as i32;
-        let base_loc = local_loc + win_geo.loc - Point::from((0, tb_h));
-        let centered = Point::from((
-            base_loc.x + (full_w - sw) / 2,
-            base_loc.y + (full_h - sh) / 2,
-        ));
-        let r = (sw.min(sh) as f32 * 0.5) * (1.0 - open_ease) + corner_radius * open_ease;
-        (centered, centered.to_physical_precise_round(scale), Size::from((sw, sh)), r)
-    } else {
-        let loc_l = local_loc + win_geo.loc - Point::from((0, tb_h));
-        (
-            loc_l,
-            loc_l.to_physical_precise_round(scale),
-            logical_size,
-            corner_radius,
-        )
-    };
+    let base_loc = local_loc + win_geo.loc - Point::from((0, tb_h));
+    let (anim_rect, draw_radius) = open_anim_rect(base_loc, full_w, full_h, open_ease, corner_radius);
+    let draw_logical_loc = anim_rect.loc;
+    let draw_loc: Point<i32, Physical> = draw_logical_loc.to_physical_precise_round(scale);
+    let draw_size = anim_rect.size;
+    debug_assert!(open_ease < 0.999 || draw_size == logical_size);
 
     let tex_src: Rectangle<f64, Logical> = Rectangle::from_size(Size::from((
         phys_size.w.max(1) as f64,
@@ -1261,25 +1164,6 @@ pub fn panel_backdrop_element(
             }
         }
     }
-}
-
-/// Computes the scaled rect and alpha for a Top Bar popover animating with `render_topbar_genie_canvas`.
-pub fn animated_topbar_backdrop_rect(
-    rect: Rectangle<i32, Logical>,
-    anchor_local_x: i32,
-    t: f32,
-) -> (Rectangle<i32, Logical>, f32) {
-    let x = t.clamp(0.0, 1.0);
-    let ease = 1.0 - (1.0 - x).powi(4);
-    let s = 0.95 + 0.05 * ease;
-    let w = (rect.size.w as f32 * s).round().max(1.0) as i32;
-    let h = (rect.size.h as f32 * s).round().max(1.0) as i32;
-    let pivot_x = (anchor_local_x as f32).clamp(16.0, (rect.size.w - 16).max(16) as f32);
-    let dx = (pivot_x * (1.0 - s)).round() as i32;
-    (
-        Rectangle::new((rect.loc.x + dx, rect.loc.y).into(), (w, h).into()),
-        ease,
-    )
 }
 
 /// Computes the scaled rect and alpha for the Launcher animating with `render_launcher_genie_canvas`.

@@ -443,6 +443,7 @@ enum Hit {
     Scrollbar,
     RenameField,
     MenuItem(usize),
+    SubMenuItem(usize),
     DialogButton(usize),
     DialogField,
     Blocker,
@@ -484,6 +485,10 @@ enum Action {
     ToggleInfo,
     Pin(PathBuf),
     Unpin(PathBuf),
+    /// Open the single selected file with a `.desktop` `Exec=` line.
+    OpenWith(String),
+    NewFile,
+    OpenTerminalHere,
 }
 
 struct MenuItem {
@@ -492,6 +497,9 @@ struct MenuItem {
     enabled: bool,
     checked: bool,
     shortcut: &'static str,
+    glyph: icons::MenuGlyph,
+    /// One-level submenu (e.g. Open With); the parent has no action.
+    submenu: Vec<MenuItem>,
 }
 
 impl MenuItem {
@@ -502,6 +510,8 @@ impl MenuItem {
             enabled: true,
             checked: false,
             shortcut,
+            glyph: icons::MenuGlyph::None,
+            submenu: Vec::new(),
         }
     }
 
@@ -512,7 +522,30 @@ impl MenuItem {
             enabled: false,
             checked: false,
             shortcut: "",
+            glyph: icons::MenuGlyph::None,
+            submenu: Vec::new(),
         }
+    }
+
+    fn submenu(label: &str, glyph: icons::MenuGlyph, items: Vec<MenuItem>) -> Self {
+        MenuItem {
+            label: label.to_string(),
+            action: None,
+            enabled: !items.is_empty(),
+            checked: false,
+            shortcut: "",
+            glyph,
+            submenu: items,
+        }
+    }
+
+    fn glyph(mut self, g: icons::MenuGlyph) -> Self {
+        self.glyph = g;
+        self
+    }
+
+    fn is_sep(&self) -> bool {
+        self.action.is_none() && self.submenu.is_empty()
     }
 
     fn enabled(mut self, on: bool) -> Self {
@@ -531,6 +564,8 @@ struct Menu {
     y: f32,
     items: Vec<MenuItem>,
     hover: Option<usize>,
+    /// Open submenu: (parent item index, hovered submenu item).
+    sub: Option<(usize, Option<usize>)>,
 }
 
 enum DialogKind {
@@ -1776,6 +1811,24 @@ impl App {
         }
     }
 
+    fn new_file(&mut self) {
+        if self.in_trash() {
+            return;
+        }
+        let path = fsops::unique_numbered(&self.cwd, "untitled.txt");
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => {
+                if !self.search.text.is_empty() {
+                    self.clear_search();
+                }
+                self.reload();
+                self.select_paths(&[path]);
+                self.start_rename();
+            }
+            Err(e) => self.error("Can't Create File", format!("The file couldn't be created: {e}")),
+        }
+    }
+
     fn new_folder(&mut self) {
         if self.in_trash() {
             return;
@@ -1995,6 +2048,24 @@ impl App {
                 }
             }
             Action::ToggleInfo => self.toggle_info(),
+            Action::OpenWith(exec) => {
+                if let Some(path) = self.selected_paths().into_iter().next() {
+                    if let Err(e) = crate::mimeapps::launch(&exec, &path, None) {
+                        self.error("Can't Open", format!("The application couldn't be started: {e}"));
+                    }
+                }
+            }
+            Action::NewFile => self.new_file(),
+            Action::OpenTerminalHere => {
+                let dir = self
+                    .selected_paths()
+                    .into_iter()
+                    .find(|p| p.is_dir())
+                    .unwrap_or_else(|| self.cwd.clone());
+                if let Err(e) = crate::mimeapps::open_terminal_in(&dir, None) {
+                    self.error("Can't Open Terminal", format!("No terminal emulator could be started: {e}"));
+                }
+            }
             Action::Pin(path) => {
                 if !self.pinned.contains(&path) {
                     self.pinned.push(path);
@@ -2208,6 +2279,7 @@ impl App {
             y,
             items,
             hover: None,
+            sub: None,
         });
         self.dirty = true;
     }
@@ -2216,59 +2288,84 @@ impl App {
         let sel = self.selected_indices();
         let single = sel.len() == 1;
         if self.in_trash() {
+            use icons::MenuGlyph as G;
             return vec![
-                MenuItem::new("Put Back", Action::Restore, ""),
-                MenuItem::new("Delete Immediately…", Action::DeletePermanently, "Del"),
+                MenuItem::new("Put Back", Action::Restore, "").glyph(G::Restore),
+                MenuItem::new("Delete Immediately…", Action::DeletePermanently, "Del").glyph(G::Delete),
                 MenuItem::sep(),
-                MenuItem::new("Copy", Action::Copy, "Ctrl+C"),
+                MenuItem::new("Copy", Action::Copy, "Ctrl+C").glyph(G::Copy),
                 MenuItem::sep(),
-                MenuItem::new("Empty Trash…", Action::EmptyTrash, "").enabled(!self.trash_empty),
+                MenuItem::new("Empty Trash…", Action::EmptyTrash, "").enabled(!self.trash_empty).glyph(G::Trash),
             ];
         }
+        use icons::MenuGlyph as G;
         let single_dir = single && self.entry(sel[0]).is_dir;
-        let mut items = vec![MenuItem::new("Open", Action::Open, "Enter")];
+        let mut items = vec![MenuItem::new("Open", Action::Open, "Enter").glyph(G::Open)];
+        if single && !single_dir {
+            items.push(MenuItem::submenu("Open With", G::OpenWith, self.open_with_items(&self.entry(sel[0]).path.clone())));
+        }
         if single_dir {
             items.push(MenuItem::new(
                 "Open in New Window",
                 Action::OpenNewWindow,
                 "",
-            ));
+            ).glyph(G::NewWindow));
+            items.push(MenuItem::new("Open in Terminal", Action::OpenTerminalHere, "").glyph(G::Terminal));
         }
         items.push(MenuItem::sep());
         items.push(
-            MenuItem::new("Get Info", Action::ToggleInfo, "Ctrl+I").checked(self.info_open),
+            MenuItem::new("Properties", Action::ToggleInfo, "Ctrl+I").checked(self.info_open).glyph(G::Info),
         );
         if single_dir {
             let path = self.entry(sel[0]).path.clone();
             items.push(if self.pinned.contains(&path) {
-                MenuItem::new("Remove from Sidebar", Action::Unpin(path), "")
+                MenuItem::new("Remove from Sidebar", Action::Unpin(path), "").glyph(G::Pin)
             } else {
-                MenuItem::new("Add to Sidebar", Action::Pin(path), "")
+                MenuItem::new("Add to Sidebar", Action::Pin(path), "").glyph(G::Pin)
             });
         }
         items.extend([
             MenuItem::sep(),
-            MenuItem::new("Rename…", Action::Rename, "F2").enabled(single),
+            MenuItem::new("Rename…", Action::Rename, "F2").enabled(single).glyph(G::Rename),
             MenuItem::sep(),
-            MenuItem::new("Copy", Action::Copy, "Ctrl+C"),
-            MenuItem::new("Cut", Action::Cut, "Ctrl+X"),
-            MenuItem::new("Copy Path", Action::CopyPath, ""),
+            MenuItem::new("Copy", Action::Copy, "Ctrl+C").glyph(G::Copy),
+            MenuItem::new("Cut", Action::Cut, "Ctrl+X").glyph(G::Cut),
+            MenuItem::new("Copy Path", Action::CopyPath, "").glyph(G::Path),
             MenuItem::sep(),
-            MenuItem::new("Move to Trash", Action::Trash, "Del"),
+            MenuItem::new("Move to Trash", Action::Trash, "Del").glyph(G::Trash),
             MenuItem::new(
                 "Delete Permanently…",
                 Action::DeletePermanently,
                 "Shift+Del",
-            ),
+            ).glyph(G::Delete),
         ]);
         items
     }
 
+    /// Open With submenu entries for `path` (default handler first).
+    fn open_with_items(&self, path: &Path) -> Vec<MenuItem> {
+        let (mime, apps, default_id) = crate::mimeapps::apps_for(path);
+        let mut out = Vec::new();
+        for (i, app) in apps.iter().take(14).enumerate() {
+            let is_default = i == 0 && Some(&app.id) == default_id.as_ref();
+            let label = if is_default { format!("{} (default)", app.name) } else { app.name.clone() };
+            out.push(MenuItem::new(&label, Action::OpenWith(app.exec.clone()), "").glyph(icons::MenuGlyph::App));
+            if is_default && apps.len() > 1 {
+                out.push(MenuItem::sep());
+            }
+        }
+        if out.is_empty() {
+            out.push(MenuItem::new(&format!("No apps for {mime}"), Action::Open, "").enabled(false));
+        }
+        out
+    }
+
     fn background_menu(&self) -> Vec<MenuItem> {
+        use icons::MenuGlyph as G;
         let mut items = Vec::new();
         if self.in_trash() {
             items.push(
-                MenuItem::new("Empty Trash…", Action::EmptyTrash, "").enabled(!self.trash_empty),
+                MenuItem::new("Empty Trash…", Action::EmptyTrash, "").enabled(!self.trash_empty).glyph(G::Trash),
             );
             items.push(MenuItem::sep());
         } else {
@@ -2276,11 +2373,15 @@ impl App {
                 "New Folder",
                 Action::NewFolder,
                 "Ctrl+Shift+N",
-            ));
+            ).glyph(G::NewFolder));
+            items.push(MenuItem::new("New Text File", Action::NewFile, "").glyph(G::NewFile));
             items.push(
                 MenuItem::new("Paste", Action::Paste, "Ctrl+V")
-                    .enabled(fsops::clipboard_read().is_some()),
+                    .enabled(fsops::clipboard_read().is_some())
+                    .glyph(G::Paste),
             );
+            items.push(MenuItem::sep());
+            items.push(MenuItem::new("Open in Terminal", Action::OpenTerminalHere, "").glyph(G::Terminal));
             items.push(MenuItem::sep());
             let name = self.title();
             if self.pinned.contains(&self.cwd) {
@@ -2301,9 +2402,11 @@ impl App {
         }
         items.extend([
             MenuItem::new("as Icons", Action::SetView(ViewMode::Grid), "Ctrl+1")
-                .checked(self.view == ViewMode::Grid),
+                .checked(self.view == ViewMode::Grid)
+                .glyph(G::Grid),
             MenuItem::new("as List", Action::SetView(ViewMode::List), "Ctrl+2")
-                .checked(self.view == ViewMode::List),
+                .checked(self.view == ViewMode::List)
+                .glyph(G::List),
             MenuItem::new(
                 if self.show_hidden {
                     "Hide Hidden Files"
@@ -2312,21 +2415,24 @@ impl App {
                 },
                 Action::ToggleHidden,
                 "Ctrl+H",
-            ),
+            )
+            .glyph(G::Eye),
             MenuItem::new("Show Info Panel", Action::ToggleInfo, "Ctrl+I")
-                .checked(self.info_open),
+                .checked(self.info_open)
+                .glyph(G::Info),
             MenuItem::sep(),
-            MenuItem::new("Open in New Window", Action::OpenNewWindow, ""),
-            MenuItem::new("Copy Path", Action::CopyPath, ""),
-            MenuItem::new("Refresh", Action::Refresh, "F5"),
+            MenuItem::new("Open in New Window", Action::OpenNewWindow, "").glyph(G::NewWindow),
+            MenuItem::new("Copy Path", Action::CopyPath, "").glyph(G::Path),
+            MenuItem::new("Refresh", Action::Refresh, "F5").glyph(G::Refresh),
         ]);
         items
     }
 
     fn place_menu(&self, i: usize) -> Vec<MenuItem> {
+        use icons::MenuGlyph as G;
         let mut items = vec![
-            MenuItem::new("Open", Action::OpenPlace(i), ""),
-            MenuItem::new("Open in New Window", Action::OpenPlaceNewWindow(i), ""),
+            MenuItem::new("Open", Action::OpenPlace(i), "").glyph(G::Open),
+            MenuItem::new("Open in New Window", Action::OpenPlaceNewWindow(i), "").glyph(G::NewWindow),
         ];
         let place = &self.places[i];
         if place.pinned {
@@ -2413,13 +2519,38 @@ impl App {
             None
         };
         if let Some(menu) = self.menu.as_mut() {
-            let hover = match &hit {
-                Some(Hit::MenuItem(i)) => Some(*i),
-                _ => None,
-            };
-            if menu.hover != hover {
-                menu.hover = hover;
-                self.dirty = true;
+            match &hit {
+                Some(Hit::MenuItem(i)) => {
+                    let i = *i;
+                    let opens_sub = menu.items.get(i).is_some_and(|it| it.enabled && !it.submenu.is_empty());
+                    let sub = if opens_sub { Some((i, None)) } else { None };
+                    if menu.hover != Some(i) || (menu.sub.map(|s| s.0) != sub.map(|s| s.0)) {
+                        menu.hover = Some(i);
+                        menu.sub = sub;
+                        self.dirty = true;
+                    }
+                }
+                Some(Hit::SubMenuItem(j)) => {
+                    if let Some((p, h)) = menu.sub.as_mut() {
+                        if *h != Some(*j) {
+                            *h = Some(*j);
+                            menu.hover = Some(*p);
+                            self.dirty = true;
+                        }
+                    }
+                }
+                _ => {
+                    // Keep an open submenu while travelling toward it; only clear row hover.
+                    if menu.sub.is_none() && menu.hover.is_some() {
+                        menu.hover = None;
+                        self.dirty = true;
+                    } else if let Some((_, h)) = menu.sub.as_mut() {
+                        if h.is_some() {
+                            *h = None;
+                            self.dirty = true;
+                        }
+                    }
+                }
             }
         }
         if hit != self.hover_hit || item != self.hover_item {
@@ -2502,13 +2633,34 @@ impl App {
             }
             return;
         }
-        if let Some(menu) = self.menu.take() {
-            if let Some(Hit::MenuItem(i)) = self.hit_at(x, y) {
-                if let Some(item) = menu.items.into_iter().nth(i) {
-                    if let (true, Some(action)) = (item.enabled, item.action) {
-                        self.perform(action);
+        if let Some(mut menu) = self.menu.take() {
+            match self.hit_at(x, y) {
+                Some(Hit::MenuItem(i)) => {
+                    let has_sub = menu.items.get(i).is_some_and(|it| !it.submenu.is_empty());
+                    if has_sub {
+                        // Clicking a submenu parent just (re)opens it.
+                        menu.hover = Some(i);
+                        menu.sub = Some((i, None));
+                        self.menu = Some(menu);
+                        self.dirty = true;
+                        return;
+                    }
+                    if let Some(item) = menu.items.into_iter().nth(i) {
+                        if let (true, Some(action)) = (item.enabled, item.action) {
+                            self.perform(action);
+                        }
                     }
                 }
+                Some(Hit::SubMenuItem(j)) => {
+                    if let Some((p, _)) = menu.sub {
+                        if let Some(item) = menu.items.into_iter().nth(p).and_then(|it| it.submenu.into_iter().nth(j)) {
+                            if let (true, Some(action)) = (item.enabled, item.action) {
+                                self.perform(action);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -2671,6 +2823,7 @@ impl App {
             }
             Hit::RenameField
             | Hit::MenuItem(_)
+            | Hit::SubMenuItem(_)
             | Hit::DialogButton(_)
             | Hit::DialogField
             | Hit::Blocker => {}
@@ -3979,43 +4132,39 @@ impl App {
     }
 
     fn menu_geometry(&self, c: &Canvas, menu: &Menu) -> (Rect, Vec<Rect>) {
-        let label_w = menu
-            .items
+        self.menu_box(c, menu.x, menu.y, &menu.items, false)
+    }
+
+    /// Lays out a menu card for `items` at (`x`, `y`); `exact_y` keeps submenus aligned to
+    /// their parent row instead of flipping above the pointer.
+    fn menu_box(&self, c: &Canvas, x: f32, y: f32, items: &[MenuItem], exact_y: bool) -> (Rect, Vec<Rect>) {
+        let label_w = items
             .iter()
             .map(|i| c.text_width(&i.label, 13.0, false))
             .fold(0.0, f32::max);
-        let short_w = menu
-            .items
+        let short_w = items
             .iter()
             .map(|i| c.text_width(i.shortcut, 12.0, false))
             .fold(0.0, f32::max);
-        let w = (label_w + short_w + 64.0).max(190.0);
-        let h: f32 = menu
-            .items
+        let has_sub = items.iter().any(|i| !i.submenu.is_empty());
+        let w = (label_w + short_w + 72.0 + if has_sub { 14.0 } else { 0.0 }).max(200.0);
+        let h: f32 = items
             .iter()
-            .map(|i| {
-                if i.action.is_some() {
-                    MENU_ITEM_H
-                } else {
-                    MENU_SEP_H
-                }
-            })
+            .map(|i| if i.is_sep() { MENU_SEP_H } else { MENU_ITEM_H })
             .sum::<f32>()
             + 10.0;
-        let x = menu.x.min(self.w - w - 4.0).max(4.0);
-        let y = if menu.y + h > self.h - 4.0 {
-            (menu.y - h).max(4.0)
+        let x = x.min(self.w - w - 4.0).max(4.0);
+        let y = if exact_y {
+            y.min(self.h - h - 4.0).max(4.0)
+        } else if y + h > self.h - 4.0 {
+            (y - h).max(4.0)
         } else {
-            menu.y
+            y
         };
         let mut rows = Vec::new();
         let mut cy = y + 5.0;
-        for item in &menu.items {
-            let ih = if item.action.is_some() {
-                MENU_ITEM_H
-            } else {
-                MENU_SEP_H
-            };
+        for item in items {
+            let ih = if item.is_sep() { MENU_SEP_H } else { MENU_ITEM_H };
             rows.push(Rect::new(x + 5.0, cy, w - 10.0, ih));
             cy += ih;
         }
@@ -4023,26 +4172,47 @@ impl App {
     }
 
     fn draw_menu(&self, c: &mut Canvas, hits: &mut Vec<(Rect, Hit)>) {
-        let t = &self.theme;
         let Some(menu) = &self.menu else { return };
         let (r, rows) = self.menu_geometry(c, menu);
-        c.shadow(
-            r.x,
-            r.y + 6.0,
-            r.w,
-            r.h,
-            9.0,
-            18.0,
-            Rgba::new(0, 0, 0, 0.35),
-        );
+        let open_sub = menu.sub.map(|s| s.0);
+        self.draw_menu_card(c, r, &rows, &menu.items, menu.hover, open_sub);
+        for (i, (item, row)) in menu.items.iter().zip(rows.iter()).enumerate() {
+            if !item.is_sep() {
+                hits.push((*row, Hit::MenuItem(i)));
+            }
+        }
+        // Submenu card to the right of its parent row (flipped left near the window edge).
+        if let Some((p, sub_hover)) = menu.sub {
+            if let (Some(parent), Some(prow)) = (menu.items.get(p), rows.get(p)) {
+                let probe = self.menu_box(c, 0.0, 0.0, &parent.submenu, true).0;
+                let mut sx = r.x + r.w - 4.0;
+                if sx + probe.w > self.w - 4.0 {
+                    sx = (r.x - probe.w + 4.0).max(4.0);
+                }
+                let (sr, srows) = self.menu_box(c, sx, prow.y - 5.0, &parent.submenu, true);
+                // The submenu card absorbs clicks between its rows.
+                hits.push((sr, Hit::Blocker));
+                self.draw_menu_card(c, sr, &srows, &parent.submenu, sub_hover, None);
+                for (j, (item, row)) in parent.submenu.iter().zip(srows.iter()).enumerate() {
+                    if !item.is_sep() {
+                        hits.push((*row, Hit::SubMenuItem(j)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_menu_card(&self, c: &mut Canvas, r: Rect, rows: &[Rect], items: &[MenuItem], hover: Option<usize>, open_sub: Option<usize>) {
+        let t = &self.theme;
+        c.shadow(r.x, r.y + 6.0, r.w, r.h, 9.0, 18.0, Rgba::new(0, 0, 0, 0.35));
         c.fill_rrect(r.x, r.y, r.w, r.h, 9.0, t.menu);
         c.stroke_rrect(r.x, r.y, r.w, r.h, 9.0, 1.0, t.sep.alpha(1.6));
-        for (i, (item, row)) in menu.items.iter().zip(rows.iter()).enumerate() {
-            if item.action.is_none() {
+        for (i, (item, row)) in items.iter().zip(rows.iter()).enumerate() {
+            if item.is_sep() {
                 c.hline(row.x + 6.0, row.y + row.h * 0.5, row.w - 12.0, t.sep);
                 continue;
             }
-            let hovered = menu.hover == Some(i) && item.enabled;
+            let hovered = (hover == Some(i) || open_sub == Some(i)) && item.enabled;
             let fg = if hovered {
                 t.on_accent(t.accent)
             } else if item.enabled {
@@ -4054,30 +4224,22 @@ impl App {
                 c.fill_rrect(row.x, row.y, row.w, row.h, 5.0, t.accent);
             }
             let cy = row.y + row.h * 0.5;
+            let gx = row.x + 14.0;
             if item.checked {
-                c.polyline(
-                    &[
-                        (row.x + 8.0, cy),
-                        (row.x + 11.0, cy + 3.5),
-                        (row.x + 17.0, cy - 4.0),
-                    ],
-                    1.7,
-                    fg,
-                );
+                c.polyline(&[(gx - 5.0, cy), (gx - 2.0, cy + 3.5), (gx + 4.0, cy - 4.0)], 1.7, fg);
+            } else {
+                icons::menu_glyph(c, gx, cy, item.glyph, fg);
             }
-            c.text_mid(row.x + 24.0, cy, &item.label, 13.0, false, fg);
+            c.text_mid(row.x + 30.0, cy, &item.label, 13.0, false, fg);
+            let mut right = row.x + row.w - 10.0;
+            if !item.submenu.is_empty() {
+                icons::chevron_right(c, right - 2.0, cy, 3.5, 1.5, fg);
+                right -= 14.0;
+            }
             if !item.shortcut.is_empty() {
                 let sw = c.text_width(item.shortcut, 12.0, false);
-                c.text_mid(
-                    row.x + row.w - 10.0 - sw,
-                    cy,
-                    item.shortcut,
-                    12.0,
-                    false,
-                    if hovered { fg } else { t.text3 },
-                );
+                c.text_mid(right - sw, cy, item.shortcut, 12.0, false, if hovered { fg } else { t.text3 });
             }
-            hits.push((*row, Hit::MenuItem(i)));
         }
     }
 

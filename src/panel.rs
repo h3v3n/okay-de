@@ -279,7 +279,7 @@ pub enum PinContextAction {
 }
 
 #[derive(Debug, Clone)]
-enum ClickTarget {
+pub enum ClickTarget {
     ToggleLauncher,
     ToggleSettings,
     OpenSettingsTab(crate::settings::SettingsTab),
@@ -294,7 +294,8 @@ enum ClickTarget {
     AreaScreenshot,
     ToggleDesktopIcons,
     ReloadWallpaper,
-    OpenTopMenu(TopBarMenu, i32),
+    /// Menu, left x and width of the clicked menu bar title (output-local).
+    OpenTopMenu(TopBarMenu, i32, i32),
     WinCenter,
     WinMinimize,
     WinMaximize,
@@ -315,6 +316,8 @@ enum ClickTarget {
     OpenAdShieldSettings,
     ToggleCaffeine,
     StartColorPicker,
+    /// Menu bar Screenshot button: interactive region capture.
+    StartScreenshot,
     ToggleSysMonPopup,
     ToggleStatusExtras,
 }
@@ -426,6 +429,22 @@ pub struct PanelState {
     pub night_light_enabled: bool,
     pub night_light_temp: i32,
     pub game_mode: bool,
+    /// Global shortcut for a full-screen screenshot (`keychord` text form).
+    pub screenshot_full_keys: String,
+    /// Global shortcut for the interactive region screenshot.
+    pub screenshot_area_keys: String,
+    /// Show a Screenshot button in the top bar status area.
+    pub topbar_screenshot_button: bool,
+    /// Frosted squircle glass tiles behind desktop icons.
+    pub desktop_icon_glass: bool,
+    /// Active cursor pack directory name (see `cursors.rs`).
+    pub cursor_pack: String,
+    /// Active cursor color variant: `default`, `green`, `blue`, `purple`, `red`, `pink`, `custom`.
+    pub cursor_variant: String,
+    /// Primary fill of the `custom` cursor variant.
+    pub cursor_custom_rgb: [u8; 3],
+    /// Logical cursor size (24 = standard).
+    pub cursor_size: i32,
     pub hot_corners: [HotCornerAction; 4],
     pub hot_corner_delay_ms: u32,
     pub audio_overamp: bool,
@@ -443,6 +462,10 @@ pub struct PanelState {
     pub hidden_builtins: Vec<LauncherItem>,
     pub pin_context_menu: Option<(Point<i32, Logical>, PinContextAction)>,
     pub top_bar_menu: Option<(TopBarMenu, i32)>,
+    /// Width of the menu bar title that opened `top_bar_menu` (its Magic Lamp anchor is the center).
+    pub top_menu_anchor_w: i32,
+    /// Global rect of the menu bar Screenshot button (when shown).
+    pub topbar_screenshot_rect: Option<Rectangle<i32, Logical>>,
     pub tray_open: bool,
     /// Menu bar "more" chevron: shows Brightness, Caffeine, Color Picker and Running Apps.
     pub status_extras_open: bool,
@@ -452,6 +475,8 @@ pub struct PanelState {
     pub ws_scroll_accum: f64,
     /// Global x of the menu bar Control Center icon centre (Control Center open animation origin).
     pub topbar_cc_anchor_x: Option<i32>,
+    /// Global x of the menu bar Notification Center (bell) icon centre.
+    pub topbar_notif_anchor_x: Option<i32>,
     pub dock_auto_revealed: bool,
     pub default_terminal: String,
     pub default_browser: String,
@@ -500,6 +525,14 @@ impl Default for PanelState {
             night_light_enabled: false,
             night_light_temp: 4200,
             game_mode: false,
+            screenshot_full_keys: "Print".to_string(),
+            screenshot_area_keys: "Super+Shift+S".to_string(),
+            topbar_screenshot_button: false,
+            desktop_icon_glass: true,
+            cursor_pack: "macOS".to_string(),
+            cursor_variant: "default".to_string(),
+            cursor_custom_rgb: [255, 149, 0],
+            cursor_size: 24,
             hot_corners: [
                 HotCornerAction::Overview,
                 HotCornerAction::None,
@@ -521,13 +554,16 @@ impl Default for PanelState {
             hidden_builtins: Vec::new(),
             pin_context_menu: None,
             top_bar_menu: None,
+            top_menu_anchor_w: 40,
+            topbar_screenshot_rect: None,
             tray_open: false,
             status_extras_open: false,
             topbar_workspaces_rect: None,
             ws_scroll_accum: 0.0,
             topbar_cc_anchor_x: None,
+            topbar_notif_anchor_x: None,
             dock_auto_revealed: false,
-            default_terminal: "foot".to_string(),
+            default_terminal: OKAY_TERM.to_string(),
             default_browser: "firefox".to_string(),
             default_file_manager: OKAY_FILES.to_string(),
             volume_percent: 75,
@@ -763,6 +799,38 @@ impl PanelState {
                         }
                     }
                     "game_mode" => self.game_mode = val == "true",
+                    "screenshot_full_keys" => {
+                        if crate::keychord::KeyChord::parse(val).is_some() {
+                            self.screenshot_full_keys = val.to_string();
+                        }
+                    }
+                    "screenshot_area_keys" => {
+                        if crate::keychord::KeyChord::parse(val).is_some() {
+                            self.screenshot_area_keys = val.to_string();
+                        }
+                    }
+                    "topbar_screenshot_button" => self.topbar_screenshot_button = val == "true",
+                    "desktop_icon_glass" => self.desktop_icon_glass = val == "true",
+                    "cursor_pack" => {
+                        if !val.is_empty() {
+                            self.cursor_pack = val.to_string();
+                        }
+                    }
+                    "cursor_variant" => {
+                        if !val.is_empty() {
+                            self.cursor_variant = val.to_ascii_lowercase();
+                        }
+                    }
+                    "cursor_custom_color" => {
+                        if let Some(rgb) = parse_hex_rgb(val) {
+                            self.cursor_custom_rgb = rgb;
+                        }
+                    }
+                    "cursor_size" => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            self.cursor_size = v.clamp(16, 96);
+                        }
+                    }
                     "hot_corner_tl" => self.hot_corners[0] = HotCornerAction::from_str(val),
                     "hot_corner_tr" => self.hot_corners[1] = HotCornerAction::from_str(val),
                     "hot_corner_bl" => self.hot_corners[2] = HotCornerAction::from_str(val),
@@ -814,7 +882,10 @@ impl PanelState {
                         }
                     }
                     "default_terminal" => {
-                        if !val.is_empty() {
+                        // okay-term replaces the previously implied default (foot).
+                        if val == "foot" {
+                            self.default_terminal = OKAY_TERM.to_string();
+                        } else if !val.is_empty() {
                             self.default_terminal = val.to_string();
                         }
                     }
@@ -935,6 +1006,15 @@ impl PanelState {
         body.push_str(&format!("night_light_enabled = {}\n", self.night_light_enabled));
         body.push_str(&format!("night_light_temp = {}\n", self.night_light_temp));
         body.push_str(&format!("game_mode = {}\n", self.game_mode));
+        body.push_str(&format!("screenshot_full_keys = \"{}\"\n", self.screenshot_full_keys));
+        body.push_str(&format!("screenshot_area_keys = \"{}\"\n", self.screenshot_area_keys));
+        body.push_str(&format!("topbar_screenshot_button = {}\n", self.topbar_screenshot_button));
+        body.push_str(&format!("desktop_icon_glass = {}\n", self.desktop_icon_glass));
+        body.push_str(&format!("cursor_pack = \"{}\"\n", self.cursor_pack));
+        body.push_str(&format!("cursor_variant = \"{}\"\n", self.cursor_variant));
+        let c = self.cursor_custom_rgb;
+        body.push_str(&format!("cursor_custom_color = \"#{:02x}{:02x}{:02x}\"\n", c[0], c[1], c[2]));
+        body.push_str(&format!("cursor_size = {}\n", self.cursor_size));
         body.push_str(&format!("hot_corner_tl = \"{}\"\n", self.hot_corners[0].as_str()));
         body.push_str(&format!("hot_corner_tr = \"{}\"\n", self.hot_corners[1].as_str()));
         body.push_str(&format!("hot_corner_bl = \"{}\"\n", self.hot_corners[2].as_str()));
@@ -999,6 +1079,16 @@ impl PanelState {
                 .spawn();
         }
     }
+}
+
+/// Parses `#rrggbb` / `rrggbb` into RGB.
+pub fn parse_hex_rgb(text: &str) -> Option<[u8; 3]> {
+    let h = text.trim().trim_start_matches('#');
+    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
 fn config_file_path() -> Option<PathBuf> {
@@ -1127,8 +1217,12 @@ pub fn scan_desktop_applications() -> Vec<DesktopAppEntry> {
 }
 
 /// Spawns the user's preferred terminal or the first available terminal emulator installed on the system.
-pub fn spawn_terminal(socket_name: &OsStr) {
+pub fn spawn_terminal(preferred: &str, socket_name: &OsStr) {
+    let preferred = terminal_program(preferred);
+    let okay_term = terminal_program(OKAY_TERM);
     let candidates = [
+        preferred.as_str(),
+        okay_term.as_str(),
         "foot",
         "kitty",
         "alacritty",
@@ -1155,6 +1249,8 @@ pub fn spawn_first_available(candidates: &[&str], socket_name: &OsStr, kind: &st
 
 /// OKay DE's native file manager binary name.
 pub const OKAY_FILES: &str = "okay-files";
+/// The bundled terminal emulator (crates/okay-term), preferred when installed.
+pub const OKAY_TERM: &str = "okay-term";
 
 /// Fallback chain after the user's preferred file manager.
 const FILE_MANAGER_FALLBACKS: [&str; 6] = [OKAY_FILES, "thunar", "pcmanfm", "nemo", "dolphin", "nautilus"];
@@ -1162,7 +1258,18 @@ const FILE_MANAGER_FALLBACKS: [&str; 6] = [OKAY_FILES, "thunar", "pcmanfm", "nem
 /// Resolves a file manager program: `okay-files` prefers the binary shipped next to the
 /// running compositor (dev/build trees), then falls back to `$PATH`.
 pub fn file_manager_program(name: &str) -> String {
-    if name == OKAY_FILES {
+    bundled_program(name)
+}
+
+/// Resolves a terminal name to a program path (`okay-term` → the sibling binary when present).
+pub fn terminal_program(name: &str) -> String {
+    bundled_program(name)
+}
+
+/// OKay DE's own tools (`okay-files`, `okay-term`) are run from next to the compositor
+/// binary when present (development builds), otherwise from `$PATH`.
+fn bundled_program(name: &str) -> String {
+    if name == OKAY_FILES || name == OKAY_TERM {
         if let Some(sibling) = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.join(OKAY_FILES)))
@@ -1202,7 +1309,8 @@ fn spawn_system_monitor(socket_name: &OsStr) {
             return;
         }
     }
-    for term in ["foot", "kitty", "alacritty", "xterm"] {
+    let okay_term = terminal_program(OKAY_TERM);
+    for term in [okay_term.as_str(), "foot", "kitty", "alacritty", "xterm"] {
         for tui in ["btop", "htop", "top"] {
             if Command::new(term)
                 .arg("-e")
@@ -1226,9 +1334,11 @@ pub fn execute_launcher_item(state: &mut OkayState, item: LauncherItem) {
             state.panel.launcher_open = !launcher_was_open;
         }
         LauncherItem::Terminal => {
-            let preferred = state.panel.default_terminal.clone();
+            let preferred = terminal_program(&state.panel.default_terminal);
+            let okay_term = terminal_program(OKAY_TERM);
             let list = [
                 preferred.as_str(),
+                okay_term.as_str(),
                 "foot",
                 "kitty",
                 "alacritty",
@@ -1306,6 +1416,311 @@ pub fn handle_panel_right_click(state: &mut OkayState, global_pos: Point<f64, Lo
     false
 }
 
+/// Executes a menu bar / Dock / launcher click target (also used by context menu actions).
+pub fn run_click_target(state: &mut OkayState, target: ClickTarget) {
+    if !matches!(target, ClickTarget::ApplyPinAction(_)) {
+        state.panel.pin_context_menu = None;
+    }
+    if !matches!(target, ClickTarget::OpenTopMenu(..)) {
+        state.panel.top_bar_menu = None;
+    }
+    match target {
+        ClickTarget::ToggleLauncher => {
+            state.panel.launcher_open = !state.panel.launcher_open;
+            if state.panel.launcher_open {
+                state.panel.search_query.clear();
+            }
+        }
+        ClickTarget::ToggleSettings => {
+            state.panel.launcher_open = false;
+            state.settings.open = !state.settings.open;
+            if state.settings.open {
+                state.settings.refresh_system_info();
+            }
+        }
+        ClickTarget::OpenSettingsTab(tab) => {
+            state.panel.launcher_open = false;
+            state.settings.open = true;
+            state.settings.active_tab = tab;
+            state.settings.refresh_system_info();
+        }
+        ClickTarget::ToggleCalendar => {
+            state.panel.launcher_open = false;
+            state.panel.tray_open = false;
+            state.overlays.calendar_open = !state.overlays.calendar_open;
+            state.overlays.notif_drawer_open = false;
+        }
+        ClickTarget::ToggleNotifDrawer => {
+            state.panel.launcher_open = false;
+            state.panel.tray_open = false;
+            state.overlays.notif_drawer_open = !state.overlays.notif_drawer_open;
+            state.overlays.calendar_open = false;
+            state.overlays.control_center_open = false;
+        }
+        ClickTarget::ToggleControlCenter => {
+            state.panel.launcher_open = false;
+            state.panel.tray_open = false;
+            state.overlays.control_center_open = !state.overlays.control_center_open;
+            state.overlays.calendar_open = false;
+            state.overlays.notif_drawer_open = false;
+        }
+        ClickTarget::ToggleStatusExtras => {
+            state.panel.status_extras_open = !state.panel.status_extras_open;
+        }
+        ClickTarget::ToggleTrayDrawer => {
+            state.panel.launcher_open = false;
+            state.panel.tray_open = !state.panel.tray_open;
+            state.overlays.calendar_open = false;
+            state.overlays.notif_drawer_open = false;
+            state.overlays.control_center_open = false;
+        }
+        ClickTarget::CloseWindowId(id) => {
+            if let Some(win) = state
+                .space
+                .elements()
+                .find(|w| w.toplevel().map(|t| t.wl_surface().id() == id).unwrap_or(false))
+                .cloned()
+            {
+                if let Some(toplevel) = win.toplevel() {
+                    toplevel.send_close();
+                }
+            }
+        }
+        ClickTarget::OpenTopMenu(menu, anchor_x, anchor_w) => {
+            state.panel.launcher_open = false;
+            if state.panel.top_bar_menu.map(|(m, _)| m) == Some(menu) {
+                state.panel.top_bar_menu = None;
+            } else {
+                state.panel.top_bar_menu = Some((menu, anchor_x));
+                state.panel.top_menu_anchor_w = anchor_w;
+                state.animations.top_menu_open_anim = 0.0;
+            }
+        }
+        ClickTarget::ToggleMute => {
+            state.panel.toggle_mute();
+            let val = if state.panel.volume_muted {
+                "Muted".to_string()
+            } else {
+                format!("{}%", state.panel.volume_percent)
+            };
+            state.overlays.show_osd(
+                "Volume",
+                &val,
+                if state.panel.volume_muted { Some(0) } else { Some(state.panel.volume_percent) },
+            );
+        }
+        ClickTarget::ToggleCaffeine => {
+            state.toggle_caffeine();
+        }
+        ClickTarget::StartScreenshot => {
+            state.panel.launcher_open = false;
+            state.panel.top_bar_menu = None;
+            state.panel.tray_open = false;
+            crate::overlays::begin_area_screenshot(state);
+        }
+        ClickTarget::StartColorPicker => {
+            state.panel.launcher_open = false;
+            state.panel.top_bar_menu = None;
+            state.panel.tray_open = false;
+            state.overlays.color_picker_active = true;
+            state.overlays.show_osd("Color Picker", "Click a pixel", None);
+        }
+        ClickTarget::ToggleSysMonPopup => {
+            state.overlays.sysmon_popup_open = !state.overlays.sysmon_popup_open;
+            if state.overlays.sysmon_popup_open {
+                crate::worker::dispatch(crate::worker::WorkerRequest::RefreshTopProcesses);
+            }
+        }
+        ClickTarget::ToggleTiling => {
+            state.panel.launcher_open = false;
+            state.toggle_tiling();
+        }
+        ClickTarget::ToggleOverview => {
+            state.panel.launcher_open = false;
+            state.overlays.overview_open = !state.overlays.overview_open;
+        }
+        ClickTarget::AreaScreenshot => {
+            state.panel.launcher_open = false;
+            crate::overlays::begin_area_screenshot(state);
+        }
+        ClickTarget::ToggleDesktopIcons => {
+            state.overlays.show_desktop_icons = !state.overlays.show_desktop_icons;
+        }
+        ClickTarget::ReloadWallpaper => {
+            state.desktop.reload();
+            state.overlays.push_notification("Wallpaper", "Reloaded desktop wallpaper");
+        }
+        ClickTarget::WinCenter => state.center_focused_window(),
+        ClickTarget::WinMinimize => state.minimize_focused_window(),
+        ClickTarget::WinMaximize => {
+            if let Some(win) = state.focused_window() {
+                state.toggle_maximize_window(&win);
+            }
+        }
+        ClickTarget::WinPin => state.toggle_always_on_top_focused(),
+        ClickTarget::WinNextWs => {
+            if let Some(win) = state.focused_window() {
+                if let Some(id) = win.toplevel().map(|t| t.wl_surface().id()) {
+                    let cur = state.workspaces.window_workspace(&id);
+                    let next_ws = if cur >= state.workspaces.count { 1 } else { cur + 1 };
+                    state.move_focused_to_workspace(next_ws);
+                    state.overlays.show_osd("Moved Window", &format!("Workspace {}", next_ws), None);
+                }
+            }
+        }
+        ClickTarget::WinClose => state.close_focused_window(),
+        ClickTarget::PinnedApp(item) => {
+            // Launch feedback bounce (the Applications grid opens instantly, like Launchpad)
+            if item != LauncherItem::Applications {
+                let bounce_key = format!("pin_{}", item.badge());
+                state.animations.trigger_dock_bounce(&bounce_key);
+            }
+            execute_launcher_item(state, item);
+        }
+        ClickTarget::Workspace(ws) => {
+            state.panel.launcher_open = false;
+            state.switch_workspace(ws);
+        }
+        ClickTarget::FocusWindow(win_id) => {
+            state.panel.launcher_open = false;
+            let found = state
+                .space
+                .elements()
+                .find(|w| {
+                    w.toplevel()
+                        .map(|t| t.wl_surface().id() == win_id)
+                        .unwrap_or(false)
+                })
+                .cloned();
+            if let Some(win) = found {
+                let win_ws = state
+                    .workspaces
+                    .window_map
+                    .get(&win_id)
+                    .copied()
+                    .unwrap_or(state.workspaces.active);
+                if win_ws != state.workspaces.active {
+                    state.switch_workspace(win_ws);
+                }
+                let is_focused = state.focused_window().as_ref() == Some(&win);
+                let is_min = state.workspaces.is_minimized(&win);
+                if is_min || is_focused {
+                    state.toggle_minimize_window(&win);
+                } else {
+                    state.focus_window(&win);
+                }
+            }
+        }
+        ClickTarget::LaunchItem(item) => {
+            execute_launcher_item(state, item);
+        }
+        ClickTarget::LaunchDesktopApp(cmd) => {
+            state.panel.launcher_open = false;
+            state.panel.search_query.clear();
+            let _ = Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .env("WAYLAND_DISPLAY", &state.socket_name)
+                .spawn();
+        }
+        ClickTarget::ApplyPinAction(pin_act) => {
+            state.panel.pin_context_menu = None;
+            match pin_act {
+                PinContextAction::PinApp(app) => {
+                    if !state.panel.custom_pinned.iter().any(|p| p.exec == app.exec) {
+                        let app_name = app.name.clone();
+                        state.panel.custom_pinned.push(app);
+                        state.panel.save_full_config(
+                            state.pointer_sensitivity,
+                            state.natural_scroll,
+                            state.animations.enabled,
+                            state.animations.speed,
+                            state.animations.minimize_effect,
+                            &state.settings.xkb_layout,
+                        );
+                        state.overlays.push_notification("Dock", format!("Added {} to the Dock", app_name));
+                    }
+                }
+                PinContextAction::PinBuiltin(item) => {
+                    if state.panel.hidden_builtins.contains(&item) {
+                        state.panel.hidden_builtins.retain(|h| *h != item);
+                        state.panel.save_full_config(
+                            state.pointer_sensitivity,
+                            state.natural_scroll,
+                            state.animations.enabled,
+                            state.animations.speed,
+                            state.animations.minimize_effect,
+                            &state.settings.xkb_layout,
+                        );
+                        state.overlays.push_notification("Dock", format!("Added {} to the Dock", item.label()));
+                    }
+                }
+                PinContextAction::UnpinBuiltin(item) => {
+                    if !state.panel.hidden_builtins.contains(&item) {
+                        state.panel.hidden_builtins.push(item);
+                        state.panel.save_full_config(
+                            state.pointer_sensitivity,
+                            state.natural_scroll,
+                            state.animations.enabled,
+                            state.animations.speed,
+                            state.animations.minimize_effect,
+                            &state.settings.xkb_layout,
+                        );
+                        state.overlays.push_notification("Dock", format!("Removed {} from the Dock", item.label()));
+                    }
+                }
+                PinContextAction::UnpinCustom(exec) => {
+                    state.panel.custom_pinned.retain(|p| p.exec != exec);
+                    state.panel.save_full_config(
+                        state.pointer_sensitivity,
+                        state.natural_scroll,
+                        state.animations.enabled,
+                        state.animations.speed,
+                        state.animations.minimize_effect,
+                        &state.settings.xkb_layout,
+                    );
+                    state.overlays.push_notification("Dock", "Removed app from the Dock");
+                }
+            }
+        }
+        ClickTarget::PowerLock => {
+            state.panel.launcher_open = false;
+            state.overlays.locked = true;
+            state.overlays.lock_input.clear();
+        }
+        ClickTarget::PowerSuspend => {
+            state.panel.launcher_open = false;
+            let _ = Command::new("systemctl").arg("suspend").spawn();
+        }
+        ClickTarget::PowerReboot => {
+            state.panel.launcher_open = false;
+            let _ = Command::new("systemctl").arg("reboot").spawn();
+        }
+        ClickTarget::PowerShutdown => {
+            state.panel.launcher_open = false;
+            let _ = Command::new("systemctl").arg("poweroff").spawn();
+        }
+        ClickTarget::PowerExit => {
+            state.running = false;
+            state.loop_signal.stop();
+        }
+        ClickTarget::OpenAdShieldSettings => {
+            state.panel.launcher_open = false;
+            state.panel.tray_open = false;
+            state.overlays.calendar_open = false;
+            state.overlays.notif_drawer_open = false;
+            state.overlays.control_center_open = false;
+            state.settings.open = true;
+            state.settings.active_tab = crate::settings::SettingsTab::AdShield;
+        }
+    }
+}
+
+/// Menu bar / Dock click target under `pos` (topmost first), if any.
+pub fn click_target_at(state: &OkayState, pos: Point<i32, Logical>) -> Option<ClickTarget> {
+    state.panel.hit_regions.iter().rev().find(|(r, _)| rect_contains(*r, pos.x, pos.y)).map(|(_, t)| t.clone())
+}
+
 /// Handles a left-click at global logical coordinates. Returns `true` if the panel or
 /// launcher menu consumed the click.
 pub fn handle_panel_click(state: &mut OkayState, global_pos: Point<f64, Logical>) -> bool {
@@ -1321,295 +1736,7 @@ pub fn handle_panel_click(state: &mut OkayState, global_pos: Point<f64, Logical>
     }
 
     if let Some(target) = matched {
-        if !matches!(target, ClickTarget::ApplyPinAction(_)) {
-            state.panel.pin_context_menu = None;
-        }
-        if !matches!(target, ClickTarget::OpenTopMenu(_, _)) {
-            state.panel.top_bar_menu = None;
-        }
-        match target {
-            ClickTarget::ToggleLauncher => {
-                state.panel.launcher_open = !state.panel.launcher_open;
-                if state.panel.launcher_open {
-                    state.panel.search_query.clear();
-                }
-            }
-            ClickTarget::ToggleSettings => {
-                state.panel.launcher_open = false;
-                state.settings.open = !state.settings.open;
-                if state.settings.open {
-                    state.settings.refresh_system_info();
-                }
-            }
-            ClickTarget::OpenSettingsTab(tab) => {
-                state.panel.launcher_open = false;
-                state.settings.open = true;
-                state.settings.active_tab = tab;
-                state.settings.refresh_system_info();
-            }
-            ClickTarget::ToggleCalendar => {
-                state.panel.launcher_open = false;
-                state.panel.tray_open = false;
-                state.overlays.calendar_open = !state.overlays.calendar_open;
-                state.overlays.notif_drawer_open = false;
-            }
-            ClickTarget::ToggleNotifDrawer => {
-                state.panel.launcher_open = false;
-                state.panel.tray_open = false;
-                state.overlays.notif_drawer_open = !state.overlays.notif_drawer_open;
-                state.overlays.calendar_open = false;
-                state.overlays.control_center_open = false;
-            }
-            ClickTarget::ToggleControlCenter => {
-                state.panel.launcher_open = false;
-                state.panel.tray_open = false;
-                state.overlays.control_center_open = !state.overlays.control_center_open;
-                state.overlays.calendar_open = false;
-                state.overlays.notif_drawer_open = false;
-            }
-            ClickTarget::ToggleStatusExtras => {
-                state.panel.status_extras_open = !state.panel.status_extras_open;
-            }
-            ClickTarget::ToggleTrayDrawer => {
-                state.panel.launcher_open = false;
-                state.panel.tray_open = !state.panel.tray_open;
-                state.overlays.calendar_open = false;
-                state.overlays.notif_drawer_open = false;
-                state.overlays.control_center_open = false;
-            }
-            ClickTarget::CloseWindowId(id) => {
-                if let Some(win) = state
-                    .space
-                    .elements()
-                    .find(|w| w.toplevel().map(|t| t.wl_surface().id() == id).unwrap_or(false))
-                    .cloned()
-                {
-                    if let Some(toplevel) = win.toplevel() {
-                        toplevel.send_close();
-                    }
-                }
-            }
-            ClickTarget::OpenTopMenu(menu, anchor_x) => {
-                state.panel.launcher_open = false;
-                if state.panel.top_bar_menu.map(|(m, _)| m) == Some(menu) {
-                    state.panel.top_bar_menu = None;
-                } else {
-                    state.panel.top_bar_menu = Some((menu, anchor_x));
-                    state.animations.top_menu_open_anim = 0.0;
-                }
-            }
-            ClickTarget::ToggleMute => {
-                state.panel.toggle_mute();
-                let val = if state.panel.volume_muted {
-                    "Muted".to_string()
-                } else {
-                    format!("{}%", state.panel.volume_percent)
-                };
-                state.overlays.show_osd(
-                    "Volume",
-                    &val,
-                    if state.panel.volume_muted { Some(0) } else { Some(state.panel.volume_percent) },
-                );
-            }
-            ClickTarget::ToggleCaffeine => {
-                state.toggle_caffeine();
-            }
-            ClickTarget::StartColorPicker => {
-                state.panel.launcher_open = false;
-                state.panel.top_bar_menu = None;
-                state.panel.tray_open = false;
-                state.overlays.color_picker_active = true;
-                state.overlays.show_osd("Color Picker", "Click a pixel", None);
-            }
-            ClickTarget::ToggleSysMonPopup => {
-                state.overlays.sysmon_popup_open = !state.overlays.sysmon_popup_open;
-                if state.overlays.sysmon_popup_open {
-                    crate::worker::dispatch(crate::worker::WorkerRequest::RefreshTopProcesses);
-                }
-            }
-            ClickTarget::ToggleTiling => {
-                state.panel.launcher_open = false;
-                state.toggle_tiling();
-            }
-            ClickTarget::ToggleOverview => {
-                state.panel.launcher_open = false;
-                state.overlays.overview_open = !state.overlays.overview_open;
-            }
-            ClickTarget::AreaScreenshot => {
-                state.panel.launcher_open = false;
-                crate::overlays::begin_area_screenshot(state);
-            }
-            ClickTarget::ToggleDesktopIcons => {
-                state.overlays.show_desktop_icons = !state.overlays.show_desktop_icons;
-            }
-            ClickTarget::ReloadWallpaper => {
-                state.desktop.reload();
-                state.overlays.push_notification("Wallpaper", "Reloaded desktop wallpaper");
-            }
-            ClickTarget::WinCenter => state.center_focused_window(),
-            ClickTarget::WinMinimize => state.minimize_focused_window(),
-            ClickTarget::WinMaximize => {
-                if let Some(win) = state.focused_window() {
-                    state.toggle_maximize_window(&win);
-                }
-            }
-            ClickTarget::WinPin => state.toggle_always_on_top_focused(),
-            ClickTarget::WinNextWs => {
-                if let Some(win) = state.focused_window() {
-                    if let Some(id) = win.toplevel().map(|t| t.wl_surface().id()) {
-                        let cur = state.workspaces.window_workspace(&id);
-                        let next_ws = if cur >= state.workspaces.count { 1 } else { cur + 1 };
-                        state.move_focused_to_workspace(next_ws);
-                        state.overlays.show_osd("Moved Window", &format!("Workspace {}", next_ws), None);
-                    }
-                }
-            }
-            ClickTarget::WinClose => state.close_focused_window(),
-            ClickTarget::PinnedApp(item) => {
-                // Launch feedback bounce (the Applications grid opens instantly, like Launchpad)
-                if item != LauncherItem::Applications {
-                    let bounce_key = format!("pin_{}", item.badge());
-                    state.animations.trigger_dock_bounce(&bounce_key);
-                }
-                execute_launcher_item(state, item);
-            }
-            ClickTarget::Workspace(ws) => {
-                state.panel.launcher_open = false;
-                state.switch_workspace(ws);
-            }
-            ClickTarget::FocusWindow(win_id) => {
-                state.panel.launcher_open = false;
-                let found = state
-                    .space
-                    .elements()
-                    .find(|w| {
-                        w.toplevel()
-                            .map(|t| t.wl_surface().id() == win_id)
-                            .unwrap_or(false)
-                    })
-                    .cloned();
-                if let Some(win) = found {
-                    let win_ws = state
-                        .workspaces
-                        .window_map
-                        .get(&win_id)
-                        .copied()
-                        .unwrap_or(state.workspaces.active);
-                    if win_ws != state.workspaces.active {
-                        state.switch_workspace(win_ws);
-                    }
-                    let is_focused = state.focused_window().as_ref() == Some(&win);
-                    let is_min = state.workspaces.is_minimized(&win);
-                    if is_min || is_focused {
-                        state.toggle_minimize_window(&win);
-                    } else {
-                        state.focus_window(&win);
-                    }
-                }
-            }
-            ClickTarget::LaunchItem(item) => {
-                execute_launcher_item(state, item);
-            }
-            ClickTarget::LaunchDesktopApp(cmd) => {
-                state.panel.launcher_open = false;
-                state.panel.search_query.clear();
-                let _ = Command::new("sh")
-                    .arg("-c")
-                    .arg(&cmd)
-                    .env("WAYLAND_DISPLAY", &state.socket_name)
-                    .spawn();
-            }
-            ClickTarget::ApplyPinAction(pin_act) => {
-                state.panel.pin_context_menu = None;
-                match pin_act {
-                    PinContextAction::PinApp(app) => {
-                        if !state.panel.custom_pinned.iter().any(|p| p.exec == app.exec) {
-                            let app_name = app.name.clone();
-                            state.panel.custom_pinned.push(app);
-                            state.panel.save_full_config(
-                                state.pointer_sensitivity,
-                                state.natural_scroll,
-                                state.animations.enabled,
-                                state.animations.speed,
-                                state.animations.minimize_effect,
-                                &state.settings.xkb_layout,
-                            );
-                            state.overlays.push_notification("Dock", format!("Added {} to the Dock", app_name));
-                        }
-                    }
-                    PinContextAction::PinBuiltin(item) => {
-                        if state.panel.hidden_builtins.contains(&item) {
-                            state.panel.hidden_builtins.retain(|h| *h != item);
-                            state.panel.save_full_config(
-                                state.pointer_sensitivity,
-                                state.natural_scroll,
-                                state.animations.enabled,
-                                state.animations.speed,
-                                state.animations.minimize_effect,
-                                &state.settings.xkb_layout,
-                            );
-                            state.overlays.push_notification("Dock", format!("Added {} to the Dock", item.label()));
-                        }
-                    }
-                    PinContextAction::UnpinBuiltin(item) => {
-                        if !state.panel.hidden_builtins.contains(&item) {
-                            state.panel.hidden_builtins.push(item);
-                            state.panel.save_full_config(
-                                state.pointer_sensitivity,
-                                state.natural_scroll,
-                                state.animations.enabled,
-                                state.animations.speed,
-                                state.animations.minimize_effect,
-                                &state.settings.xkb_layout,
-                            );
-                            state.overlays.push_notification("Dock", format!("Removed {} from the Dock", item.label()));
-                        }
-                    }
-                    PinContextAction::UnpinCustom(exec) => {
-                        state.panel.custom_pinned.retain(|p| p.exec != exec);
-                        state.panel.save_full_config(
-                            state.pointer_sensitivity,
-                            state.natural_scroll,
-                            state.animations.enabled,
-                            state.animations.speed,
-                            state.animations.minimize_effect,
-                            &state.settings.xkb_layout,
-                        );
-                        state.overlays.push_notification("Dock", "Removed app from the Dock");
-                    }
-                }
-            }
-            ClickTarget::PowerLock => {
-                state.panel.launcher_open = false;
-                state.overlays.locked = true;
-                state.overlays.lock_input.clear();
-            }
-            ClickTarget::PowerSuspend => {
-                state.panel.launcher_open = false;
-                let _ = Command::new("systemctl").arg("suspend").spawn();
-            }
-            ClickTarget::PowerReboot => {
-                state.panel.launcher_open = false;
-                let _ = Command::new("systemctl").arg("reboot").spawn();
-            }
-            ClickTarget::PowerShutdown => {
-                state.panel.launcher_open = false;
-                let _ = Command::new("systemctl").arg("poweroff").spawn();
-            }
-            ClickTarget::PowerExit => {
-                state.running = false;
-                state.loop_signal.stop();
-            }
-            ClickTarget::OpenAdShieldSettings => {
-                state.panel.launcher_open = false;
-                state.panel.tray_open = false;
-                state.overlays.calendar_open = false;
-                state.overlays.notif_drawer_open = false;
-                state.overlays.control_center_open = false;
-                state.settings.open = true;
-                state.settings.active_tab = crate::settings::SettingsTab::AdShield;
-            }
-        }
+        run_click_target(state, target);
         return true;
     }
 
@@ -1636,7 +1763,7 @@ enum DockPin {
 }
 
 /// Lower-cased Wayland `app_id` of a window (empty if the client never set one).
-fn window_app_id(window: &Window) -> String {
+pub(crate) fn window_app_id(window: &Window) -> String {
     window
         .toplevel()
         .and_then(|t| {
@@ -1734,6 +1861,7 @@ pub fn render_panel_elements(
         state.panel.topbar_brightness_rect = None;
         state.panel.topbar_clock_rect = None;
         state.panel.topbar_sysmon_rect = None;
+        state.panel.topbar_screenshot_rect = None;
         state.panel.topbar_workspaces_rect = None;
         state.panel.dock_area_rect = None;
     }
@@ -1871,6 +1999,7 @@ pub fn render_panel_elements(
             Caffeine,
             ColorPicker,
             RunningApps,
+            Screenshot,
         }
         const ICON_W: i32 = 34;
         const ITEM_GAP: i32 = 2;
@@ -1913,7 +2042,9 @@ pub fn render_panel_elements(
             .as_ref()
             .map(|t| 26 + mb.measure_text_px(t, val_sz))
             .unwrap_or(0);
-        let vol_w = (34 + bat_extra_w).max(24 + mb.measure_text_px("100%", font_sz) + bat_extra_w + 10);
+        // The Sound item only draws the speaker glyph (+ optional battery), so its pill — and
+        // therefore its click/hover/scroll hitbox — is exactly that content plus symmetric padding.
+        let vol_w = ICON_W + bat_extra_w;
 
         let cpu_txt = format!("{}%", state.panel.cpu_usage_pct);
         let ram_txt = format!("{}%", state.panel.ram_usage_pct);
@@ -1947,12 +2078,16 @@ pub fn render_panel_elements(
         if extras_open || state.panel.tray_open {
             extras_group.push((StatusItem::RunningApps, ICON_W));
         }
+        let mut primary_group = vec![
+            (StatusItem::ControlCenter, ICON_W),
+            (StatusItem::Notifications, ICON_W),
+            (StatusItem::Sound, vol_w),
+        ];
+        if state.panel.topbar_screenshot_button {
+            primary_group.push((StatusItem::Screenshot, ICON_W));
+        }
         let groups: [Vec<(StatusItem, i32)>; 3] = [
-            vec![
-                (StatusItem::ControlCenter, ICON_W),
-                (StatusItem::Notifications, ICON_W),
-                (StatusItem::Sound, vol_w),
-            ],
+            primary_group,
             vec![(StatusItem::SysMon, sys_w), (StatusItem::AdShield, shield_w)],
             extras_group,
         ];
@@ -1988,7 +2123,7 @@ pub fn render_panel_elements(
             state
                 .panel
                 .hit_regions
-                .push((item_rect, ClickTarget::OpenTopMenu(menu_kind, mx)));
+                .push((item_rect, ClickTarget::OpenTopMenu(menu_kind, mx, iw)));
             mx += iw + 2;
         }
 
@@ -2092,6 +2227,7 @@ pub fn render_panel_elements(
                     StatusItem::Extras => extras_open,
                     StatusItem::ColorPicker => state.overlays.color_picker_active,
                     StatusItem::RunningApps => state.panel.tray_open,
+                    StatusItem::Screenshot => state.overlays.screenshot_selecting,
                     StatusItem::Sound | StatusItem::AdShield | StatusItem::Brightness | StatusItem::Caffeine => false,
                 };
                 if let Some(bg) = status_bg(rect, active) {
@@ -2113,6 +2249,9 @@ pub fn render_panel_elements(
                         Some(ClickTarget::ToggleControlCenter)
                     }
                     StatusItem::Notifications => {
+                        if is_primary {
+                            state.panel.topbar_notif_anchor_x = Some(output_geo.loc.x + x + w / 2);
+                        }
                         crate::icons::draw_bell_glyph(&mut mb, gcx, cy_f, glyph_sc, fg_prim);
                         if !state.overlays.notifications.is_empty() || !state.overlays.history.is_empty() {
                             mb.fill_circle_aa(gcx + 7.0, cy_f - 6.0, 2.5, [accent[0], accent[1], accent[2], 255]);
@@ -2213,6 +2352,13 @@ pub fn render_panel_elements(
                         crate::icons::draw_pipette_glyph(&mut mb, gcx, cy_f, glyph_sc * 0.95, fg_prim);
                         Some(ClickTarget::StartColorPicker)
                     }
+                    StatusItem::Screenshot => {
+                        crate::icons::draw_screenshot_glyph(&mut mb, gcx, cy_f, glyph_sc, fg_prim);
+                        if is_primary {
+                            state.panel.topbar_screenshot_rect = Some(rect);
+                        }
+                        Some(ClickTarget::StartScreenshot)
+                    }
                     StatusItem::RunningApps => {
                         // Stacked "layers" glyph: the running-apps list.
                         let gx = gcx.round() as i32;
@@ -2268,151 +2414,101 @@ pub fn render_panel_elements(
         }
 
         // Background Apps / Tray Drawer Popover (from Top Bar Chevron Arrow)
-        if state.panel.tray_open && is_primary {
-            let mut bg_rows: Vec<(String, String, Option<ObjectId>)> = Vec::new();
-            for win in state.space.elements() {
-                if let Some(id) = win.toplevel().map(|t| t.wl_surface().id()) {
-                    let title = window_title_str(win);
-                    let status = if state.workspaces.is_minimized(win) {
-                        "Minimized".to_string()
-                    } else if state.workspaces.is_on_active_workspace(win) {
-                        "Active".to_string()
-                    } else {
-                        format!("Desktop {}", state.workspaces.window_workspace(&id))
-                    };
-                    bg_rows.push((title, status, Some(id)));
-                }
-            }
-            for cmd in &state.panel.autostart_cmds {
-                let short_cmd = cmd.split_whitespace().next().unwrap_or(cmd).to_string();
-                bg_rows.push((short_cmd, "Autostart".to_string(), None));
-            }
-
-            let tw = 288;
-            let visible_rows = bg_rows.len().clamp(1, 7);
-            let th = 50 + visible_rows as i32 * 36;
-            let tx = (tray_anchor_x - tw / 2).clamp(8, (output_geo.size.w - tw - 8).max(8));
-            let ty = topbar_h + 6;
-            let mut tcan = Canvas::new(tw, th);
-            tcan.fill_frosted_backdrop_panel(0, 0, tw, th, 16);
-            tcan.draw_text_px(14, 12, "Running Apps", 13.5, fg_prim);
-
-            if bg_rows.is_empty() {
-                tcan.draw_text_px(14, 46, "No apps are running.", 12.0, fg_sec);
-            } else {
-                for (ri, (name, status, id_opt)) in bg_rows.into_iter().take(7).enumerate() {
-                    let ry = 42 + ri as i32 * 36;
-                    let row_rect = Rectangle::new(
-                        (output_geo.loc.x + tx + 10, output_geo.loc.y + ty + ry).into(),
-                        (tw - 50, 30).into(),
-                    );
-                    let hov = rect_contains(row_rect, pointer_x, pointer_y);
-                    tcan.fill_rounded_rect_aa(
-                        10,
-                        ry,
-                        tw - 20,
-                        30,
-                        8,
-                        if hov { pill_hov } else { pill_bg },
-                    );
-                    let short_name: String = name.chars().take(20).collect();
-                    tcan.draw_text_px(18, ry + 8, &short_name, 12.0, fg_prim);
-                    let sw = tcan.measure_text_px(&status, 10.5);
-                    tcan.draw_text_px(
-                        tw - 46 - sw,
-                        ry + 9,
-                        &status,
-                        10.5,
-                        [accent[0], accent[1], accent[2], 235],
-                    );
-
-                    if let Some(id) = id_opt {
-                        state.panel.hit_regions.push((row_rect, ClickTarget::FocusWindow(id.clone())));
-                        let close_rect = Rectangle::new(
-                            (output_geo.loc.x + tx + tw - 38, output_geo.loc.y + ty + ry + 3).into(),
-                            (24, 24).into(),
-                        );
-                        let chov = rect_contains(close_rect, pointer_x, pointer_y);
-                        tcan.fill_rounded_rect_aa(
-                            tw - 38,
-                            ry + 3,
-                            24,
-                            24,
-                            6,
-                            if chov { [225, 76, 94, 230] } else { [255, 255, 255, 18] },
-                        );
-                        tcan.draw_text_px(tw - 30, ry + 7, "x", 11.5, [242, 244, 255, 255]);
-                        state.panel.hit_regions.push((close_rect, ClickTarget::CloseWindowId(id)));
+        if is_primary {
+            let tray_frame = if state.panel.tray_open {
+                let mut bg_rows: Vec<(String, String, Option<ObjectId>)> = Vec::new();
+                for win in state.space.elements() {
+                    if let Some(id) = win.toplevel().map(|t| t.wl_surface().id()) {
+                        let title = window_title_str(win);
+                        let status = if state.workspaces.is_minimized(win) {
+                            "Minimized".to_string()
+                        } else if state.workspaces.is_on_active_workspace(win) {
+                            "Active".to_string()
+                        } else {
+                            format!("Desktop {}", state.workspaces.window_workspace(&id))
+                        };
+                        bg_rows.push((title, status, Some(id)));
                     }
                 }
-            }
+                for cmd in &state.panel.autostart_cmds {
+                    let short_cmd = cmd.split_whitespace().next().unwrap_or(cmd).to_string();
+                    bg_rows.push((short_cmd, "Autostart".to_string(), None));
+                }
 
-            let anim_t = state.animations.tray_open_anim;
-            if state.animations.enabled && anim_t < 0.995 {
-                let anchor_local = (tray_anchor_x - tx).clamp(24, tw - 24);
-                if let Some(elem) = crate::animation::render_topbar_genie_canvas(
-                    &tcan.pixels,
+                let tw = 288;
+                let visible_rows = bg_rows.len().clamp(1, 7);
+                let th = 50 + visible_rows as i32 * 36;
+                let tx = (tray_anchor_x - tw / 2).clamp(8, (output_geo.size.w - tw - 8).max(8));
+                let ty = topbar_h + 6;
+                let mut tcan = Canvas::new(tw, th);
+                tcan.fill_frosted_backdrop_panel(0, 0, tw, th, 16);
+                tcan.draw_text_px(14, 12, "Running Apps", 13.5, fg_prim);
+
+                if bg_rows.is_empty() {
+                    tcan.draw_text_px(14, 46, "No apps are running.", 12.0, fg_sec);
+                } else {
+                    for (ri, (name, status, id_opt)) in bg_rows.into_iter().take(7).enumerate() {
+                        let ry = 42 + ri as i32 * 36;
+                        let row_rect = Rectangle::new(
+                            (output_geo.loc.x + tx + 10, output_geo.loc.y + ty + ry).into(),
+                            (tw - 50, 30).into(),
+                        );
+                        let hov = rect_contains(row_rect, pointer_x, pointer_y);
+                        tcan.fill_rounded_rect_aa(
+                            10,
+                            ry,
+                            tw - 20,
+                            30,
+                            8,
+                            if hov { pill_hov } else { pill_bg },
+                        );
+                        let short_name: String = name.chars().take(20).collect();
+                        tcan.draw_text_px(18, ry + 8, &short_name, 12.0, fg_prim);
+                        let sw = tcan.measure_text_px(&status, 10.5);
+                        tcan.draw_text_px(
+                            tw - 46 - sw,
+                            ry + 9,
+                            &status,
+                            10.5,
+                            [accent[0], accent[1], accent[2], 235],
+                        );
+
+                        if let Some(id) = id_opt {
+                            state.panel.hit_regions.push((row_rect, ClickTarget::FocusWindow(id.clone())));
+                            let close_rect = Rectangle::new(
+                                (output_geo.loc.x + tx + tw - 38, output_geo.loc.y + ty + ry + 3).into(),
+                                (24, 24).into(),
+                            );
+                            let chov = rect_contains(close_rect, pointer_x, pointer_y);
+                            tcan.fill_rounded_rect_aa(
+                                tw - 38,
+                                ry + 3,
+                                24,
+                                24,
+                                6,
+                                if chov { [225, 76, 94, 230] } else { [255, 255, 255, 18] },
+                            );
+                            tcan.draw_text_px(tw - 30, ry + 7, "x", 11.5, [242, 244, 255, 255]);
+                            state.panel.hit_regions.push((close_rect, ClickTarget::CloseWindowId(id)));
+                        }
+                    }
+                }
+                Some(crate::popover::PopoverFrame::new(
+                    std::mem::take(&mut tcan.pixels),
                     tw,
                     th,
-                    Point::from((tx, ty)),
-                    anchor_local,
-                    anim_t,
-                    renderer,
-                    scale,
-                ) {
-                    elements.insert(0, elem);
-                    let (bd_rect, bd_alpha) = crate::render::animated_topbar_backdrop_rect(
-                        Rectangle::new((tx, ty).into(), (tw, th).into()),
-                        anchor_local,
-                        anim_t,
-                    );
-                    if let Some(sh) = crate::render::panel_backdrop_element(
-                        state,
-                        renderer,
-                        output,
-                        scale,
-                        "tray_drawer",
-                        bd_rect,
-                        16.0,
-                        bd_alpha,
-                    ) {
-                        elements.insert(1, sh);
-                    }
-                }
+                    (tx, ty),
+                    tray_anchor_x,
+                    topbar_h - 3,
+                    16.0,
+                ))
             } else {
-                let tbuf = MemoryRenderBuffer::from_slice(
-                    &tcan.pixels,
-                    Fourcc::Abgr8888,
-                    (tw, th),
-                    1,
-                    Transform::Normal,
-                    None,
-                );
-                let tphys: Point<f64, Physical> =
-                    Point::<i32, Logical>::from((tx, ty)).to_f64().to_physical(scale);
-                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                    renderer,
-                    tphys,
-                    &tbuf,
-                    None,
-                    None,
-                    Some((tw, th).into()),
-                    Kind::Unspecified,
-                ) {
-                    elements.insert(0, OkayRenderElements::Memory(elem));
-                    if let Some(sh) = crate::render::panel_backdrop_element(
-                        state,
-                        renderer,
-                        output,
-                        scale,
-                        "tray_drawer",
-                        Rectangle::new((tx, ty).into(), (tw, th).into()),
-                        16.0,
-                        1.0,
-                    ) {
-                        elements.insert(1, sh);
-                    }
-                }
+                None
+            };
+            let anim_t = state.animations.tray_open_anim;
+            let pe = crate::popover::topbar_popover_elements(state, renderer, output, scale, "tray_drawer", tray_frame, anim_t);
+            for (i, e) in pe.into_iter().enumerate() {
+                elements.insert(i, e);
             }
         }
 
@@ -2845,8 +2941,8 @@ pub fn render_panel_elements(
         }
 
         // Top Bar Dropdown Menus (`File`, `View`, `Window`, `Help`)
-        if let Some((menu_kind, anchor_x)) = state.panel.top_bar_menu {
-            if is_primary {
+        if is_primary {
+            let menu_frame = if let Some((menu_kind, anchor_x)) = state.panel.top_bar_menu {
                 let rows: Vec<(&str, &str, ClickTarget, bool)> = match menu_kind {
                     TopBarMenu::File => vec![
                         ("New Terminal Window", "Super+Return", ClickTarget::PinnedApp(LauncherItem::Terminal), false),
@@ -2907,74 +3003,22 @@ pub fn render_panel_elements(
                         iy += 10;
                     }
                 }
-
-                let anim_t = state.animations.top_menu_open_anim;
-                if state.animations.enabled && anim_t < 0.995 {
-                    let anchor_local = (anchor_x + 24 - mx).clamp(24, mw - 24);
-                    if let Some(elem) = crate::animation::render_topbar_genie_canvas(
-                        &mcan.pixels,
-                        mw,
-                        mh,
-                        Point::from((mx, my)),
-                        anchor_local,
-                        anim_t,
-                        renderer,
-                        scale,
-                    ) {
-                        elements.insert(0, elem);
-                        let (bd_rect, bd_alpha) = crate::render::animated_topbar_backdrop_rect(
-                            Rectangle::new((mx, my).into(), (mw, mh).into()),
-                            anchor_local,
-                            anim_t,
-                        );
-                        if let Some(sh) = crate::render::panel_backdrop_element(
-                            state,
-                            renderer,
-                            output,
-                            scale,
-                            "top_menu",
-                            bd_rect,
-                            16.0,
-                            bd_alpha,
-                        ) {
-                            elements.insert(1, sh);
-                        }
-                    }
-                } else {
-                    let mbuf = MemoryRenderBuffer::from_slice(
-                        &mcan.pixels,
-                        Fourcc::Abgr8888,
-                        (mw, mh),
-                        1,
-                        Transform::Normal,
-                        None,
-                    );
-                    let mphys: Point<f64, Physical> =
-                        Point::<i32, Logical>::from((mx, my)).to_f64().to_physical(scale);
-                    if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                        renderer,
-                        mphys,
-                        &mbuf,
-                        None,
-                        None,
-                        Some((mw, mh).into()),
-                        Kind::Unspecified,
-                    ) {
-                        elements.insert(0, OkayRenderElements::Memory(elem));
-                        if let Some(sh) = crate::render::panel_backdrop_element(
-                            state,
-                            renderer,
-                            output,
-                            scale,
-                            "top_menu",
-                            Rectangle::new((mx, my).into(), (mw, mh).into()),
-                            16.0,
-                            1.0,
-                        ) {
-                            elements.insert(1, sh);
-                        }
-                    }
-                }
+                Some(crate::popover::PopoverFrame::new(
+                    std::mem::take(&mut mcan.pixels),
+                    mw,
+                    mh,
+                    (mx, my),
+                    anchor_x + state.panel.top_menu_anchor_w / 2,
+                    topbar_h - 3,
+                    16.0,
+                ))
+            } else {
+                None
+            };
+            let anim_t = state.animations.top_menu_open_anim;
+            let pe = crate::popover::topbar_popover_elements(state, renderer, output, scale, "top_menu", menu_frame, anim_t);
+            for (i, e) in pe.into_iter().enumerate() {
+                elements.insert(i, e);
             }
         }
     } else {
